@@ -49,6 +49,11 @@ func (r *repository) HealthCheck(ctx context.Context) error {
 // StartTaskSession creates the task's session and launches the agent in its
 // task window. It never launches into a session that already exists, where an
 // agent may be running: typed keys would reach that agent.
+//
+// It types the launch's prefill input once the agent's binary runs in the
+// foreground and the window shows its ready marker. For an agent that reports
+// that it takes input with a hook event instead, it types nothing: it waits
+// for the binary alone, and leaves the input to PrefillAgentPane.
 func (r *repository) StartTaskSession(
 	ctx context.Context,
 	task *core.Task,
@@ -70,7 +75,8 @@ func (r *repository) StartTaskSession(
 		return pane, nil
 	}
 
-	if err := r.sendKeys(ctx, exactWindowTarget(task.TmuxSession, taskWindowName), launch.Command); err != nil {
+	target := exactWindowTarget(task.TmuxSession, taskWindowName)
+	if err := r.sendKeys(ctx, target, launch.Command); err != nil {
 		return core.TmuxPaneRef{}, r.cleanupStartedSession(ctx, task.TmuxSession, err)
 	}
 
@@ -82,14 +88,19 @@ func (r *repository) StartTaskSession(
 	if binary == "" {
 		binary = launch.Command[0]
 	}
-	if err := r.waitForPrompt(
-		ctx, task.TmuxSession, taskWindowName, binary, launch.ReadyMarker,
-	); err != nil {
+	if launch.ReadyHookEvent != "" {
+		if err := r.waitForCommand(ctx, target, binary); err != nil {
+			return core.TmuxPaneRef{}, r.cleanupStartedSession(ctx, task.TmuxSession, err)
+		}
+		return pane, nil
+	}
+	if err := r.waitForPrompt(ctx, target, binary, launch.ReadyMarker); err != nil {
 		return core.TmuxPaneRef{}, r.cleanupStartedSession(ctx, task.TmuxSession, err)
 	}
 	r.sleep(promptInputSettleDelay)
 
-	if err := r.typeInWindow(ctx, task.TmuxSession, taskWindowName, launch.PrefillInput); err != nil {
+	buffer := prefillBufferName(normalizedSessionName(task.TmuxSession) + "-" + taskWindowName)
+	if err := r.pasteInput(ctx, target, buffer, launch.PrefillInput); err != nil {
 		return core.TmuxPaneRef{}, r.cleanupStartedSession(ctx, task.TmuxSession, err)
 	}
 
@@ -98,8 +109,7 @@ func (r *repository) StartTaskSession(
 	}
 
 	r.sleep(prefillSubmitDelay)
-	target := exactWindowTarget(task.TmuxSession, taskWindowName)
-	if err := r.ensureAgentInForeground(ctx, target); err != nil {
+	if err := r.ensureAgentInForeground(ctx, target, submittingPrompt); err != nil {
 		return core.TmuxPaneRef{}, r.cleanupStartedSession(ctx, task.TmuxSession, err)
 	}
 	if err := r.pressEnter(ctx, target); err != nil {
@@ -107,6 +117,55 @@ func (r *repository) StartTaskSession(
 	}
 
 	return pane, nil
+}
+
+// PrefillAgentPane pastes input into the agent running in pane and, when
+// submit is set, presses Enter there, once. Like CloseAgentPane it first
+// checks that this client's tmux server is the pane's, as pane IDs restart on
+// every server. It pastes only once the program in the pane has turned on
+// bracketed paste, so the input arrives as one paste. It refuses to type into
+// a shell, before the paste and again before Enter: the agent may have
+// exited, and Enter would run the input as a command. Whatever fails, it
+// leaves the pane and its session as they are.
+func (r *repository) PrefillAgentPane(
+	ctx context.Context,
+	pane core.TmuxPaneRef,
+	input []string,
+	submit bool,
+) error {
+	paneID := strings.TrimSpace(pane.ID)
+	if paneID == "" {
+		return errors.New("tmux did not report the pane the agent runs in")
+	}
+	result, err := r.runner.Run(ctx, "", "tmux", "display-message", "-p", "-t", paneID, "#{socket_path}\t#{pid}")
+	if err != nil {
+		return fmt.Errorf("find the agent's pane %s: %w", paneID, err)
+	}
+	socketPath, serverPID, _ := strings.Cut(strings.TrimRight(result.Stdout, "\r\n"), "\t")
+	if !pane.Server.IsZero() && tmuxServer(socketPath, serverPID) != pane.Server {
+		return fmt.Errorf("the agent's pane %s is on another tmux server than the one rig reaches", paneID)
+	}
+
+	r.sleep(promptInputSettleDelay)
+	if err := r.waitForBracketedPaste(ctx, paneID); err != nil {
+		return err
+	}
+	if err := r.ensureAgentInForeground(ctx, paneID, pastingPrompt); err != nil {
+		return err
+	}
+	buffer := prefillBufferName("pane-" + strings.TrimPrefix(paneID, "%"))
+	if err := r.pasteInput(ctx, paneID, buffer, input); err != nil {
+		return err
+	}
+	if !submit {
+		return nil
+	}
+
+	r.sleep(prefillSubmitDelay)
+	if err := r.ensureAgentInForeground(ctx, paneID, submittingPrompt); err != nil {
+		return err
+	}
+	return r.pressEnter(ctx, paneID)
 }
 
 // SplitAgentPane opens a pane at the right edge of the window that holds pane
@@ -851,21 +910,36 @@ var shellCommands = map[string]bool{
 	"nu":   true,
 }
 
-// ensureAgentInForeground refuses to submit input typed into a shell. The
-// ready marker found in the pane may be a shell prompt's, as when the agent
-// failed to start, and pressing Enter there would run the prompt as a
-// command. Anything but a shell counts as the agent, since an agent need not
-// show its own name: native Claude Code shows its version.
-func (r *repository) ensureAgentInForeground(ctx context.Context, target string) error {
+// prefillStep is a step of prefilling an agent that needs the agent in the
+// foreground, as the error that refuses the step words it.
+type prefillStep struct {
+	doing string
+	done  string
+}
+
+var (
+	pastingPrompt    = prefillStep{doing: "pasting", done: "pasted"}
+	submittingPrompt = prefillStep{doing: "submitting", done: "submitted"}
+)
+
+// ensureAgentInForeground refuses a step of prefilling the agent in the
+// target pane while a shell is in its foreground. The ready marker found in
+// the pane may be a shell prompt's, as when the agent failed to start, and
+// the agent may have exited since it started: input pasted there would not
+// reach it, and pressing Enter would run the prompt as a command. Anything
+// but a shell counts as the agent, since an agent need not show its own
+// name: native Claude Code shows its version.
+func (r *repository) ensureAgentInForeground(ctx context.Context, target string, step prefillStep) error {
 	result, err := r.runner.Run(ctx, "", "tmux", "display-message", "-p", "-t", target, "#{pane_current_command}")
 	if err != nil {
-		return fmt.Errorf("check the command in the task window before submitting the prompt: %w", err)
+		return fmt.Errorf("check the command in the task window before %s the prompt: %w", step.doing, err)
 	}
 	command := strings.TrimSpace(result.Stdout)
 	if command == "" || r.isShell(command) {
 		return fmt.Errorf(
-			"the agent is not running in the task window (%q is), so the prompt was not submitted",
+			"the agent is not running in the task window (%q is), so the prompt was not %s",
 			command,
+			step.done,
 		)
 	}
 	return nil
@@ -894,16 +968,8 @@ func (r *repository) pressEnter(ctx context.Context, target string) error {
 	return nil
 }
 
-func (r *repository) capturePaneContent(ctx context.Context, session, window string) (string, error) {
-	result, err := r.runner.Run(
-		ctx,
-		"",
-		"tmux",
-		"capture-pane",
-		"-t",
-		exactWindowTarget(session, window),
-		"-p",
-	)
+func (r *repository) capturePaneContent(ctx context.Context, target string) (string, error) {
+	result, err := r.runner.Run(ctx, "", "tmux", "capture-pane", "-t", target, "-p")
 	if err != nil {
 		return "", err
 	}
@@ -911,33 +977,74 @@ func (r *repository) capturePaneContent(ctx context.Context, session, window str
 	return result.Stdout, nil
 }
 
-func (r *repository) typeInWindow(ctx context.Context, session, window string, command []string) error {
-	text := strings.Join(command, " ")
-	bufferName := "rig-prefill-" + normalizedSessionName(session) + "-" + window
+// waitForBracketedPaste waits until the program in the target pane has turned
+// on bracketed paste, which an agent does a moment after it starts. Until
+// then tmux pastes a buffer raw, and the program reads the input's line
+// breaks as Enter: an agent would submit a prompt line by line, and a program
+// that never reads its terminal would leave the lines for the shell to run
+// once it exits. A program that has not turned it on after a few seconds does
+// not take pasted text, and the paste is refused.
+//
+// A tmux that does not know the flag expands it to nothing: the wait is then
+// skipped, and the paste goes ahead as it would without this check.
+func (r *repository) waitForBracketedPaste(ctx context.Context, target string) error {
+	const (
+		pollInterval = 100 * time.Millisecond
+		timeout      = 5 * time.Second
+	)
+
+	deadline := r.now().Add(timeout)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		result, err := r.runner.Run(ctx, "", "tmux", "display-message", "-p", "-t", target, "#{bracket_paste_flag}")
+		if err != nil {
+			return fmt.Errorf("check whether the agent's pane takes pasted text: %w", err)
+		}
+		if flag := strings.TrimSpace(result.Stdout); flag == "1" || flag == "" {
+			return nil
+		}
+		if !r.now().Before(deadline) {
+			return errors.New(
+				"the program in the agent's pane does not take pasted text (it has not turned on " +
+					"bracketed paste), so the prompt was not pasted",
+			)
+		}
+
+		r.sleep(pollInterval)
+	}
+}
+
+// prefillBufferName names the tmux buffer that carries prefill input to the
+// pane or window name identifies.
+func prefillBufferName(name string) string {
+	return "rig-prefill-" + name
+}
+
+// pasteInput pastes input into the target pane, as one bracketed paste when
+// the program there has turned bracketed paste on, so that it takes the
+// input's line breaks as text rather than as Enter. It goes through the tmux
+// buffer named buffer, which it deletes again.
+func (r *repository) pasteInput(ctx context.Context, target, buffer string, input []string) error {
+	text := strings.Join(input, " ")
 
 	_, err := r.runner.RunWithStdin(ctx, subprocess.RunWithStdinOptions{
 		Cwd:   "",
 		Name:  "tmux",
-		Args:  []string{"load-buffer", "-b", bufferName, "-"},
+		Args:  []string{"load-buffer", "-b", buffer, "-"},
 		Stdin: text,
 	})
 	if err != nil {
 		return fmt.Errorf("load task input into tmux buffer: %w", err)
 	}
 
-	_, pasteErr := r.runner.Run(
-		ctx,
-		"",
-		"tmux",
-		"paste-buffer",
-		"-p",
-		"-t",
-		exactWindowTarget(session, window),
-		"-b",
-		bufferName,
-	)
+	_, pasteErr := r.runner.Run(ctx, "", "tmux", "paste-buffer", "-p", "-t", target, "-b", buffer)
 
-	_, deleteErr := r.runner.Run(ctx, "", "tmux", "delete-buffer", "-b", bufferName)
+	_, deleteErr := r.runner.Run(ctx, "", "tmux", "delete-buffer", "-b", buffer)
 	if pasteErr != nil {
 		if deleteErr != nil {
 			return errors.Join(pasteErr, deleteErr)
@@ -948,11 +1055,35 @@ func (r *repository) typeInWindow(ctx context.Context, session, window string, c
 	return deleteErr
 }
 
-// waitForPrompt waits until binary runs in the window and the window shows
-// marker. The marker alone is not enough: a shell prompt can show it, as
-// Powerlevel10k's instant prompt shows ❯ while the shell is still starting,
-// and input typed into a shell that is starting up may never reach the agent.
-func (r *repository) waitForPrompt(ctx context.Context, session, window, binary, marker string) error {
+// waitForPrompt waits until binary runs in the target pane's foreground and
+// the pane shows marker. The marker alone is not enough: a shell prompt can
+// show it, as Powerlevel10k's instant prompt shows ❯ while the shell is still
+// starting, and input typed into a shell that is starting up may never reach
+// the agent.
+func (r *repository) waitForPrompt(ctx context.Context, target, binary, marker string) error {
+	return r.waitForAgent(ctx, errors.New("timed out waiting for "+marker+" prompt"), func() bool {
+		if !r.agentInForeground(ctx, target, binary) {
+			return false
+		}
+		content, err := r.capturePaneContent(ctx, target)
+		return err == nil && strings.Contains(content, marker)
+	})
+}
+
+// waitForCommand waits until binary runs in the target pane's foreground.
+// That proves that the agent's command started, not that the agent takes
+// input: an agent can run for a long time before it does, as Claude does
+// while it asks whether to trust the folder.
+func (r *repository) waitForCommand(ctx context.Context, target, binary string) error {
+	timedOut := fmt.Errorf("timed out waiting for %s to start", filepath.Base(binary))
+	return r.waitForAgent(ctx, timedOut, func() bool {
+		return r.agentInForeground(ctx, target, binary)
+	})
+}
+
+// waitForAgent polls arrived until it reports true, and fails with timedOut
+// when it has not after two minutes.
+func (r *repository) waitForAgent(ctx context.Context, timedOut error, arrived func() bool) error {
 	const (
 		pollInterval = 500 * time.Millisecond
 		// The wait includes the shell's own startup, which can take tens of
@@ -960,7 +1091,6 @@ func (r *repository) waitForPrompt(ctx context.Context, session, window, binary,
 		timeout = 2 * time.Minute
 	)
 
-	target := exactWindowTarget(session, window)
 	deadline := r.now().Add(timeout)
 	for r.now().Before(deadline) {
 		select {
@@ -969,17 +1099,14 @@ func (r *repository) waitForPrompt(ctx context.Context, session, window, binary,
 		default:
 		}
 
-		if r.agentInForeground(ctx, target, binary) {
-			content, err := r.capturePaneContent(ctx, session, window)
-			if err == nil && strings.Contains(content, marker) {
-				return nil
-			}
+		if arrived() {
+			return nil
 		}
 
 		r.sleep(pollInterval)
 	}
 
-	return errors.New("timed out waiting for " + marker + " prompt")
+	return timedOut
 }
 
 // agentInForeground reports whether a process of binary is in the target

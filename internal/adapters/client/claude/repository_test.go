@@ -35,10 +35,11 @@ func TestRepositoryBuildTaskSessionLaunchSpec_StartsClaudeAndPrefillsTaskPrompt(
 
 	launch, err := repo.BuildTaskSessionLaunchSpec(&core.Task{Prompt: "add billing retry flow"})
 	require.NoError(t, err)
+	// Claude shows that it takes input with a hook event, not a screen marker.
 	require.Equal(t, core.TaskSessionLaunchSpec{
-		Command:      []string{"claude"},
-		ReadyMarker:  "❯",
-		PrefillInput: []string{"add billing retry flow"},
+		Command:        []string{"claude"},
+		ReadyHookEvent: core.HookEventSessionStart,
+		PrefillInput:   []string{"add billing retry flow"},
 	}, launch)
 }
 
@@ -57,8 +58,7 @@ func TestRepositoryBuildReconnectTaskSessionLaunchSpec_ResumesByRecordedSessionI
 	launch, err := repo.BuildReconnectTaskSessionLaunchSpec(&core.Task{}, "sess-1")
 	require.NoError(t, err)
 	require.Equal(t, core.TaskSessionLaunchSpec{
-		Command:     []string{"claude", "--resume", "sess-1"},
-		ReadyMarker: "❯",
+		Command: []string{"claude", "--resume", "sess-1"},
 	}, launch)
 }
 

@@ -10,6 +10,7 @@ import (
 type taskOperation string
 
 const (
+	taskOperationCreate        taskOperation = "create"
 	taskOperationDelete        taskOperation = "delete"
 	taskOperationReconnect     taskOperation = "reconnect"
 	taskOperationRemoveAgent   taskOperation = "remove agent"
@@ -18,6 +19,8 @@ const (
 
 func (o taskOperation) progressLabel() string {
 	switch o {
+	case taskOperationCreate:
+		return "being created"
 	case taskOperationDelete:
 		return "deleting the task"
 	case taskOperationReconnect:
@@ -79,32 +82,54 @@ func (c *taskOperationCoordinator) Run(
 	}
 
 	c.mu.Lock()
-	if active := c.active[taskID]; active != nil {
-		if coalesce && active.kind == kind {
-			c.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-active.done:
-				return active.err
-			}
-		}
-		activeKind := active.kind
+	if active := c.active[taskID]; active != nil && coalesce && active.kind == kind {
 		c.mu.Unlock()
-		return &taskOperationInProgressError{TaskID: taskID, Active: activeKind}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-active.done:
+			return active.err
+		}
+	}
+	end, err := c.beginLocked(taskID, kind)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	err = run(ctx)
+	end(err)
+
+	return err
+}
+
+// Begin makes kind the task's running operation until the returned function is
+// called with the operation's result. It is for an operation that cannot run
+// inside Run: a new task's creation, which must hold its task from before the
+// task's record is saved. Begin refuses a task that has an operation running.
+func (c *taskOperationCoordinator) Begin(taskID string, kind taskOperation) (func(error), error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return func(error) {}, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.beginLocked(taskID, kind)
+}
+
+func (c *taskOperationCoordinator) beginLocked(taskID string, kind taskOperation) (func(error), error) {
+	if active := c.active[taskID]; active != nil {
+		return nil, &taskOperationInProgressError{TaskID: taskID, Active: active.kind}
 	}
 
 	active := &activeTaskOperation{done: make(chan struct{}), kind: kind}
 	c.active[taskID] = active
-	c.mu.Unlock()
-
-	err := run(ctx)
-
-	c.mu.Lock()
-	active.err = err
-	delete(c.active, taskID)
-	close(active.done)
-	c.mu.Unlock()
-
-	return err
+	return func(err error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		active.err = err
+		delete(c.active, taskID)
+		close(active.done)
+	}, nil
 }

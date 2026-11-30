@@ -9,7 +9,7 @@ import (
 
 // Without process groups, shutdown reaches only the process itself.
 
-func startInOwnProcessGroup(*exec.Cmd) {}
+func StartInOwnProcessGroup(*exec.Cmd) {}
 
 func terminateProcessGroup(process *os.Process) error {
 	return process.Kill()
@@ -17,4 +17,8 @@ func terminateProcessGroup(process *os.Process) error {
 
 func killProcessGroup(process *os.Process) error {
 	return process.Kill()
+}
+
+func processGroupExists(*os.Process) bool {
+	return false
 }

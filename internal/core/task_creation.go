@@ -16,9 +16,12 @@ import (
 // taskCreation is the Task creation module: it turns a prompt or pull request
 // source into a persisted task record, an isolated worktree, a prepared
 // workspace, and a started provider session, reporting coarse-grained
-// progress along the way. Failed creations persist the failed step and are
-// retryable from that step. A new task's Launch choice becomes its Launch
-// provider's Launch default.
+// progress along the way. It saves each step on the task's record as the step
+// starts, so every reader of the record sees where the creation is. Failed
+// creations persist the failed step and are retryable from that step. A
+// creation is its task's running Task operation, so nothing else acts on the
+// task until it is ready or failed. A new task's Launch choice becomes its
+// Launch provider's Launch default.
 type taskCreation struct {
 	tasks       TaskRepository
 	gitWorktree GitWorktreeClient
@@ -51,15 +54,10 @@ func newTaskCreation(
 
 type taskCreationStepAction struct {
 	step TaskCreateProgressStep
-	run  func(context.Context) error
+	// run runs the step. A step that succeeds may return a notice: something
+	// the creation's caller should know that does not fail the creation.
+	run func(context.Context) (string, error)
 }
-
-type taskCreationStepPersistence int
-
-const (
-	taskCreationStepPersistenceReadyOnly taskCreationStepPersistence = iota
-	taskCreationStepPersistenceEachStep
-)
 
 // CreateTaskStream creates a new task and streams progress events followed by
 // exactly one terminal result event. The stream lifetime is owned by ctx.
@@ -69,8 +67,8 @@ func (c *taskCreation) CreateTaskStream(
 ) (<-chan TaskCreateEvent, error) {
 	return c.taskCreateEventStream(
 		ctx,
-		func(ctx context.Context, reporter TaskCreateProgressReporter) (*Task, error) {
-			return c.CreateTaskWithProgress(ctx, input, reporter)
+		func(ctx context.Context, reporter TaskCreateProgressReporter) (*Task, string, error) {
+			return c.createTask(ctx, input, reporter)
 		},
 	)
 }
@@ -84,32 +82,45 @@ func (c *taskCreation) RetryTaskCreationStream(
 ) (<-chan TaskCreateEvent, error) {
 	return c.taskCreateEventStream(
 		ctx,
-		func(ctx context.Context, reporter TaskCreateProgressReporter) (*Task, error) {
-			return c.RetryTaskCreationWithProgress(ctx, taskID, reporter)
+		func(ctx context.Context, reporter TaskCreateProgressReporter) (*Task, string, error) {
+			return c.retryTaskCreation(ctx, taskID, reporter)
 		},
 	)
 }
 
 // CreateTaskWithProgress creates a new task while reporting coarse-grained
-// creation milestones to the provided reporter when non-nil.
+// creation milestones to the provided reporter when non-nil. It drops the
+// creation's notice, which CreateTaskStream carries.
 func (c *taskCreation) CreateTaskWithProgress(
 	ctx context.Context,
 	input CreateTaskInput,
 	reporter TaskCreateProgressReporter,
 ) (*Task, error) {
+	task, _, err := c.createTask(ctx, input, reporter)
+	return task, err
+}
+
+// createTask creates a new task, reporting its steps to reporter when
+// non-nil. Besides the task it returns the creation's notice: what the caller
+// of a creation that succeeded should know about it, or "".
+func (c *taskCreation) createTask(
+	ctx context.Context,
+	input CreateTaskInput,
+	reporter TaskCreateProgressReporter,
+) (*Task, string, error) {
 	input, err := normalizeTaskLaunchChoice(input)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	repoCtx, err := c.targetRepo(ctx, input)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	provider, providerClient, err := c.launcher.resolveProvider(ctx, input.Provider)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	c.saveLaunchDefault(ctx, input)
 
@@ -143,32 +154,48 @@ func (c *taskCreation) saveLaunchDefault(ctx context.Context, input CreateTaskIn
 
 // RetryTaskCreationWithProgress resumes a failed task creation from its
 // recorded failed step while reporting the same progress milestones as
-// initial creation.
+// initial creation. It drops the retry's notice, which
+// RetryTaskCreationStream carries.
 func (c *taskCreation) RetryTaskCreationWithProgress(
 	ctx context.Context,
 	taskID string,
 	reporter TaskCreateProgressReporter,
 ) (*Task, error) {
-	var task *Task
-	err := c.operations.Run(ctx, taskID, taskOperationRetryCreation, false, func(ctx context.Context) error {
-		var runErr error
-		task, runErr = c.retryTaskCreationWithProgress(ctx, taskID, reporter)
-		return runErr
-	})
+	task, _, err := c.retryTaskCreation(ctx, taskID, reporter)
 	return task, err
 }
 
-func (c *taskCreation) retryTaskCreationWithProgress(
+// retryTaskCreation resumes a failed task creation as the task's running Task
+// operation. Besides the task it returns the retry's notice, as createTask
+// does.
+func (c *taskCreation) retryTaskCreation(
 	ctx context.Context,
 	taskID string,
 	reporter TaskCreateProgressReporter,
-) (*Task, error) {
+) (*Task, string, error) {
+	var (
+		task   *Task
+		notice string
+	)
+	err := c.operations.Run(ctx, taskID, taskOperationRetryCreation, false, func(ctx context.Context) error {
+		var runErr error
+		task, notice, runErr = c.retryFailedSteps(ctx, taskID, reporter)
+		return runErr
+	})
+	return task, notice, err
+}
+
+func (c *taskCreation) retryFailedSteps(
+	ctx context.Context,
+	taskID string,
+	reporter TaskCreateProgressReporter,
+) (*Task, string, error) {
 	task, err := taskByID(ctx, c.tasks, taskID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if task.CreationStatus != TaskCreationStatusFailed {
-		return nil, fmt.Errorf("task creation is not failed")
+		return nil, "", fmt.Errorf("task creation is not failed")
 	}
 
 	// The choice to submit the prompt belongs to the initial creation alone:
@@ -182,14 +209,12 @@ func (c *taskCreation) retryTaskCreationWithProgress(
 		false,
 	), task.CreationStep)
 	if !ok {
-		return nil, fmt.Errorf("task creation failed step %q is not retryable", task.CreationStep)
+		return nil, "", fmt.Errorf("task creation failed step %q is not retryable", task.CreationStep)
 	}
 	keepExistingSessionOnRetry(steps)
 
-	if err := c.runSteps(ctx, task, reporter, steps, taskCreationStepPersistenceEachStep); err != nil {
-		return task, err
-	}
-	return task, nil
+	notice, err := c.runSteps(ctx, task, reporter, steps)
+	return task, notice, err
 }
 
 func (c *taskCreation) createTaskFromPrompt(
@@ -199,14 +224,14 @@ func (c *taskCreation) createTaskFromPrompt(
 	providerClient ProviderClient,
 	input CreateTaskInput,
 	reporter TaskCreateProgressReporter,
-) (*Task, error) {
+) (*Task, string, error) {
 	reportTaskCreateProgress(reporter, TaskCreateProgressSuggestingName, nil)
 	suggestion, err := suggestTaskName(ctx, providerClient, repoCtx.Root, input.Prompt)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	task, err := c.saveNewTask(ctx, func(existingTasks []*Task) (*Task, error) {
+	task, endCreation, err := c.saveNewTask(ctx, func(existingTasks []*Task) (*Task, error) {
 		taskSlug := uniqueTaskSlug(repoCtx.Root, suggestion.Name, existingTasks)
 		task := newPromptTaskRecord(
 			repoCtx,
@@ -222,7 +247,7 @@ func (c *taskCreation) createTaskFromPrompt(
 		return task, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	steps := c.creationSteps(
@@ -233,10 +258,9 @@ func (c *taskCreation) createTaskFromPrompt(
 		},
 		input.SubmitPrompt,
 	)
-	if err := c.runSteps(ctx, task, reporter, steps, taskCreationStepPersistenceReadyOnly); err != nil {
-		return task, err
-	}
-	return task, nil
+	notice, err := c.runSteps(ctx, task, reporter, steps)
+	endCreation(err)
+	return task, notice, err
 }
 
 func (c *taskCreation) createTaskFromPullRequest(
@@ -245,14 +269,14 @@ func (c *taskCreation) createTaskFromPullRequest(
 	provider Provider,
 	input CreateTaskInput,
 	reporter TaskCreateProgressReporter,
-) (*Task, error) {
+) (*Task, string, error) {
 	pr := input.Source.PullRequest
 	if pr == nil {
-		return nil, fmt.Errorf("pull request source is required")
+		return nil, "", fmt.Errorf("pull request source is required")
 	}
 
 	var existingWorktree string
-	task, err := c.saveNewTask(ctx, func(existingTasks []*Task) (*Task, error) {
+	task, endCreation, err := c.saveNewTask(ctx, func(existingTasks []*Task) (*Task, error) {
 		if existingTaskForBranch(existingTasks, repoCtx.Root, pr.BranchName) != nil {
 			return nil, fmt.Errorf("PR already has workspace")
 		}
@@ -284,7 +308,7 @@ func (c *taskCreation) createTaskFromPullRequest(
 		return task, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	createWorktree := func(ctx context.Context) error {
@@ -294,42 +318,53 @@ func (c *taskCreation) createTaskFromPullRequest(
 		createWorktree = nil
 	}
 	steps := c.creationSteps(task, repoCtx.Root, createWorktree, input.SubmitPrompt)
-	if err := c.runSteps(ctx, task, reporter, steps, taskCreationStepPersistenceReadyOnly); err != nil {
-		return task, err
-	}
-	return task, nil
+	notice, err := c.runSteps(ctx, task, reporter, steps)
+	endCreation(err)
+	return task, notice, err
 }
 
 // saveNewTask saves the task newTask makes from the tasks saved so far. It
 // lets one creation at a time list, pick and save, as creations run at once
 // and two picking from the same list could take the same slug, and so the
 // same branch, worktree and session.
+//
+// It makes the creation the task's running Task operation before it saves the
+// record, so no other operation, such as a Reconnect from a TUI that lists the
+// new task, can take the task first. The caller ends the operation by calling
+// the returned function with the creation's result.
 func (c *taskCreation) saveNewTask(
 	ctx context.Context,
 	newTask func(existingTasks []*Task) (*Task, error),
-) (*Task, error) {
+) (*Task, func(error), error) {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
 
 	existingTasks, err := c.tasks.ListTasks(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	task, err := newTask(existingTasks)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	endCreation, err := c.operations.Begin(task.ID, taskOperationCreate)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err := c.tasks.CreateTask(ctx, task); err != nil {
-		return nil, err
+		endCreation(err)
+		return nil, nil, err
 	}
-	return task, nil
+	return task, endCreation, nil
 }
 
 // creationSteps returns the retryable steps that turn a task record into a
-// ready task. submitPrompt submits the task's prompt once the session starts
-// with it pasted in; only an initial creation that asked for it sets it. A nil
-// createWorktree means the task's worktree exists already: it is neither
-// created nor seeded, as seeding replaces the files it copies.
+// ready task. submitPrompt submits the task's prompt once it is pasted into
+// the session's agent; only an initial creation that asked for it sets it. A
+// nil createWorktree means the task's worktree exists already: it is neither
+// created nor seeded, as seeding replaces the files it copies. Starting the
+// session is the step with a notice: what became of the task's prompt when it
+// did not reach the agent as asked.
 func (c *taskCreation) creationSteps(
 	task *Task,
 	repoRoot string,
@@ -339,27 +374,26 @@ func (c *taskCreation) creationSteps(
 	return []taskCreationStepAction{
 		{
 			step: TaskCreateProgressCreatingWorktree,
-			run: func(ctx context.Context) error {
+			run: func(ctx context.Context) (string, error) {
 				if createWorktree == nil {
-					return nil
+					return "", nil
 				}
 				if err := createWorktree(ctx); err != nil {
-					return fmt.Errorf("create worktree: %w", err)
+					return "", fmt.Errorf("create worktree: %w", err)
 				}
-				return nil
+				return "", nil
 			},
 		},
 		{
 			step: TaskCreateProgressPreparingWorkspace,
-			run: func(ctx context.Context) error {
-				return c.launcher.prepareWorkspace(ctx, task, repoRoot, createWorktree != nil)
+			run: func(ctx context.Context) (string, error) {
+				return "", c.launcher.prepareWorkspace(ctx, task, repoRoot, createWorktree != nil)
 			},
 		},
 		{
 			step: TaskCreateProgressStartingSession,
-			run: func(ctx context.Context) error {
-				_, err := c.launcher.startSession(ctx, task, submitPrompt)
-				return err
+			run: func(ctx context.Context) (string, error) {
+				return c.launcher.startSession(ctx, task, submitPrompt)
 			},
 		},
 	}
@@ -375,11 +409,12 @@ func keepExistingSessionOnRetry(steps []taskCreationStepAction) {
 			continue
 		}
 		start := steps[i].run
-		steps[i].run = func(ctx context.Context) error {
-			if err := start(ctx); !errors.Is(err, ErrTaskSessionExists) {
-				return err
+		steps[i].run = func(ctx context.Context) (string, error) {
+			notice, err := start(ctx)
+			if errors.Is(err, ErrTaskSessionExists) {
+				return "", nil
 			}
-			return nil
+			return notice, err
 		}
 	}
 }
@@ -396,26 +431,47 @@ func taskCreationStepsFrom(
 	return nil, false
 }
 
+// runSteps runs a creation's steps in order, then marks its task ready, and
+// returns the notices of its steps for the creation's caller. It saves each
+// step on the task's record before running it, so the record says where the
+// creation is while it runs, and where it stopped when the daemon stops
+// before it ends. A step that fails marks the task failed at that step.
+//
+// A save that fails ends the creation, which marks the task failed like a
+// step that fails: left as being created, with no creation running, the task
+// would take no retry. A step that could not be saved does not run and is the
+// one a retry starts from. A task that could not be saved as ready fails at
+// its last step, starting the session, whose retry keeps the Session that runs
+// and marks the task ready.
 func (c *taskCreation) runSteps(
 	ctx context.Context,
 	task *Task,
 	reporter TaskCreateProgressReporter,
 	steps []taskCreationStepAction,
-	stepPersistence taskCreationStepPersistence,
-) error {
+) (string, error) {
+	var (
+		step    TaskCreateProgressStep
+		notices []string
+	)
 	for _, action := range steps {
-		reportTaskCreateProgress(reporter, action.step, task)
-		if stepPersistence == taskCreationStepPersistenceEachStep {
-			if err := c.markStep(ctx, task, action.step); err != nil {
-				return err
-			}
+		step = action.step
+		reportTaskCreateProgress(reporter, step, task)
+		if err := c.markStep(ctx, task, step); err != nil {
+			return "", c.markFailed(ctx, task, step, fmt.Errorf("save creation step: %w", err))
 		}
-		if err := action.run(ctx); err != nil {
-			return c.markFailed(ctx, task, action.step, err)
+		notice, err := action.run(ctx)
+		if err != nil {
+			return "", c.markFailed(ctx, task, step, err)
+		}
+		if notice != "" {
+			notices = append(notices, notice)
 		}
 	}
 
-	return c.markReady(ctx, task)
+	if err := c.markReady(ctx, task); err != nil {
+		return "", c.markFailed(ctx, task, step, fmt.Errorf("save task as ready: %w", err))
+	}
+	return strings.Join(notices, "; "), nil
 }
 
 func reportTaskCreateProgress(reporter TaskCreateProgressReporter, step TaskCreateProgressStep, task *Task) {
@@ -449,15 +505,15 @@ func (r taskCreateChanReporter) ReportTaskCreateProgress(step TaskCreateProgress
 
 func (c *taskCreation) taskCreateEventStream(
 	ctx context.Context,
-	run func(context.Context, TaskCreateProgressReporter) (*Task, error),
+	run func(context.Context, TaskCreateProgressReporter) (*Task, string, error),
 ) (<-chan TaskCreateEvent, error) {
 	events := make(chan TaskCreateEvent, 8)
 
 	go func() {
 		defer close(events)
 
-		task, err := run(ctx, taskCreateChanReporter{ctx: ctx, events: events})
-		terminal := TaskCreateEvent{Task: task}
+		task, notice, err := run(ctx, taskCreateChanReporter{ctx: ctx, events: events})
+		terminal := TaskCreateEvent{Task: task, Notice: notice}
 		if err != nil {
 			terminal = TaskCreateEvent{Err: err, Task: task}
 		}
@@ -556,16 +612,101 @@ func (c *taskCreation) markFailed(
 	step TaskCreateProgressStep,
 	cause error,
 ) error {
+	if err := c.saveFailed(ctx, task, step, cause); err != nil {
+		return fmt.Errorf("%w; persist task creation failure: %w", cause, err)
+	}
+	return cause
+}
+
+// saveFailed saves the task as failed at step, with cause as its creation
+// error.
+func (c *taskCreation) saveFailed(
+	ctx context.Context,
+	task *Task,
+	step TaskCreateProgressStep,
+	cause error,
+) error {
 	task.CreationStatus = TaskCreationStatusFailed
 	task.CreationStep = step
 	if cause != nil {
 		task.CreationError = cause.Error()
 	}
 	task.UpdatedAt = time.Now().UTC()
-	if err := c.tasks.UpdateTask(ctx, task); err != nil {
-		return fmt.Errorf("%w; persist task creation failure: %w", cause, err)
+	return c.tasks.UpdateTask(ctx, task)
+}
+
+// errCreationCutOff is the creation error of a task whose creation was still
+// running when the daemon stopped.
+var errCreationCutOff = errors.New("the rig daemon stopped while the task was being created")
+
+// failUnfinished marks failed every task whose record says it is being
+// created. The daemon runs it as it starts, once it is the only daemon and
+// before it serves, so before any creation can run: the creation of such a
+// task ended with the daemon that ran it, so nothing would finish it, and it
+// could not be retried while it is not failed. Each task fails at the step it
+// was at, which a retry resumes from. A task that cannot be saved does not
+// keep the others from failing.
+func (c *taskCreation) failUnfinished(ctx context.Context) []error {
+	tasks, err := c.tasks.ListTasks(ctx)
+	if err != nil {
+		return []error{fmt.Errorf("list tasks for unfinished task creations: %w", err)}
 	}
-	return cause
+
+	var errs []error
+	for _, task := range tasks {
+		if task == nil || task.CreationStatus != TaskCreationStatusCreating {
+			continue
+		}
+		step, stepErr := c.unfinishedStep(ctx, task)
+		if stepErr != nil {
+			errs = append(errs, fmt.Errorf("find the step to retry task %s from: %w", task.ID, stepErr))
+		}
+		if saveErr := c.saveFailed(ctx, task, step, errCreationCutOff); saveErr != nil {
+			errs = append(errs, fmt.Errorf("fail task %s unfinished creation: %w", task.ID, saveErr))
+		}
+	}
+	return errs
+}
+
+// unfinishedStep is the step a task whose creation was cut off is retried
+// from: the one its record names. A record names none when an older Rig made
+// it, or when its creation was cut off before its first step.
+//
+// A task without a step that has ever had an agent session has been used: an
+// older Rig showed it as an ordinary task, which its user could reconnect and
+// work in. Its retry starts at starting the session, which only starts the
+// Session if it is missing. An earlier step would seed its worktree again,
+// replacing files there, and run the setup script over the work in it.
+//
+// Any other task without a step is retried from preparing the workspace when
+// its branch has a worktree and from creating the worktree otherwise, as git
+// refuses to create a worktree that exists and a retry from there could never
+// succeed.
+//
+// When a lookup fails, the error says why and the step is the one whose retry
+// changes least: starting the session when the agent sessions cannot be read,
+// and creating the worktree when git cannot say.
+func (c *taskCreation) unfinishedStep(ctx context.Context, task *Task) (TaskCreateProgressStep, error) {
+	if task.CreationStep != "" {
+		return task.CreationStep, nil
+	}
+
+	agentSession, err := c.tasks.LatestAgentSession(ctx, task.ID)
+	if err != nil {
+		return TaskCreateProgressStartingSession, fmt.Errorf("read its agent sessions: %w", err)
+	}
+	if agentSession != nil {
+		return TaskCreateProgressStartingSession, nil
+	}
+
+	worktree, err := c.gitWorktree.BranchWorktree(ctx, task.RepoRoot, task.BranchName)
+	if err != nil {
+		return TaskCreateProgressCreatingWorktree, fmt.Errorf("find its branch's worktree: %w", err)
+	}
+	if worktree != "" {
+		return TaskCreateProgressPreparingWorkspace, nil
+	}
+	return TaskCreateProgressCreatingWorktree, nil
 }
 
 func (c *taskCreation) markReady(ctx context.Context, task *Task) error {

@@ -9,9 +9,9 @@ import (
 	"syscall"
 )
 
-// startInOwnProcessGroup makes the process lead a new process group, so
+// StartInOwnProcessGroup makes the process lead a new process group, so
 // signals sent to the group also reach the children it starts.
-func startInOwnProcessGroup(cmd *exec.Cmd) {
+func StartInOwnProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
@@ -23,6 +23,12 @@ func terminateProcessGroup(process *os.Process) error {
 // killProcessGroup kills every process in the group.
 func killProcessGroup(process *os.Process) error {
 	return signalProcessGroup(process, syscall.SIGKILL)
+}
+
+// processGroupExists reports whether a process is left in the group. One that
+// has exited but has not been waited for is still in it.
+func processGroupExists(process *os.Process) bool {
+	return !errors.Is(signalProcessGroup(process, 0), os.ErrProcessDone)
 }
 
 // signalProcessGroup reports a group with no process left as

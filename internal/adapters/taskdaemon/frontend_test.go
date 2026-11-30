@@ -120,6 +120,33 @@ func TestFrontend_CreateTaskStreamRejectsUnexpectedFrame(t *testing.T) {
 	require.ErrorContains(t, got[0].Err, `unexpected task create stream message "tasks_list"`)
 }
 
+// A creation that succeeded always has its task: a frontend that took a
+// terminal frame without one as a success would show a task that is not
+// there.
+func TestFrontend_CreateTaskStreamRejectsATaskCreatedFrameWithoutATask(t *testing.T) {
+	t.Parallel()
+
+	client := &frontend{socketPath: fakeDaemonSocket(t,
+		`{"type":"task_created","ok":true,"payload":{"notice":"the agent has not reported that it started"}}`,
+	)}
+
+	events, err := client.CreateTaskStream(context.Background(), core.CreateTaskInput{
+		Cwd:      "/tmp/repo",
+		Prompt:   "add retries",
+		Provider: core.ProviderCodex,
+	})
+	require.NoError(t, err)
+
+	var got []core.TaskCreateEvent
+	for event := range events {
+		got = append(got, event)
+	}
+	require.Len(t, got, 1)
+	require.EqualError(t, got[0].Err, "task_created envelope without a task")
+	require.Nil(t, got[0].Task)
+	require.Empty(t, got[0].Notice)
+}
+
 func TestFrontend_SubscribeTaskStatusRejectsBadAck(t *testing.T) {
 	t.Parallel()
 

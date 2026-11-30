@@ -70,7 +70,6 @@ func TestTaskServiceCreateTask_CreatesWorkspaceSessionAndPersistsTask(t *testing
 	require.Equal(t, "feat/billing-retry-flow", task.BranchName)
 	require.Equal(t, "/tmp/repo_billing-retry-flow", svc.repoClient.createdTask.WorktreePath)
 	require.Equal(t, "repo_billing-retry-flow", svc.sessionClient.startedTask.TmuxSession)
-	require.Equal(t, 1, svc.taskRepo.updateCount)
 	require.Equal(t, TaskCreationStatusReady, svc.taskRepo.updatedTask.CreationStatus)
 	require.Empty(t, svc.taskRepo.updatedTask.CreationError)
 	require.True(t, svc.workspace.setupCalled)
@@ -254,7 +253,11 @@ func TestTaskServiceCreateTask_ReturnsErrorWithoutPersistingLifecycleWhenWorkspa
 	require.False(t, svc.workspace.bootstrapCalled)
 	require.Nil(t, svc.sessionClient.startedTask)
 	require.EqualError(t, err, "build workspace bootstrap spec: bootstrap failed")
-	require.Equal(t, 1, svc.taskRepo.updateCount)
+	require.Equal(t, []creationSave{
+		{TaskCreationStatusCreating, TaskCreateProgressCreatingWorktree},
+		{TaskCreationStatusCreating, TaskCreateProgressPreparingWorkspace},
+		{TaskCreationStatusFailed, TaskCreateProgressPreparingWorkspace},
+	}, svc.taskRepo.creationSaves())
 	require.Equal(t, TaskCreationStatusFailed, svc.taskRepo.updatedTask.CreationStatus)
 	require.Equal(t, TaskCreateProgressPreparingWorkspace, svc.taskRepo.updatedTask.CreationStep)
 	require.Equal(t, "build workspace bootstrap spec: bootstrap failed", svc.taskRepo.updatedTask.CreationError)
@@ -281,7 +284,11 @@ func TestTaskServiceCreateTask_ReturnsErrorWithoutPersistingLifecycleWhenWorkspa
 	require.False(t, svc.workspace.bootstrapCalled)
 	require.Nil(t, svc.sessionClient.startedTask)
 	require.EqualError(t, err, "setup workspace: setup script failed")
-	require.Equal(t, 1, svc.taskRepo.updateCount)
+	require.Equal(t, []creationSave{
+		{TaskCreationStatusCreating, TaskCreateProgressCreatingWorktree},
+		{TaskCreationStatusCreating, TaskCreateProgressPreparingWorkspace},
+		{TaskCreationStatusFailed, TaskCreateProgressPreparingWorkspace},
+	}, svc.taskRepo.creationSaves())
 	require.Equal(t, TaskCreationStatusFailed, svc.taskRepo.updatedTask.CreationStatus)
 	require.Equal(t, TaskCreateProgressPreparingWorkspace, svc.taskRepo.updatedTask.CreationStep)
 	require.Equal(t, "setup workspace: setup script failed", svc.taskRepo.updatedTask.CreationError)
@@ -581,7 +588,12 @@ func TestTaskServiceCreateTask_ReturnsErrorWithoutPersistingLifecycleWhenRuntime
 	require.Error(t, err)
 	require.NotNil(t, task)
 	require.EqualError(t, err, "start task session: tmux failed")
-	require.Equal(t, 1, svc.taskRepo.updateCount)
+	require.Equal(t, []creationSave{
+		{TaskCreationStatusCreating, TaskCreateProgressCreatingWorktree},
+		{TaskCreationStatusCreating, TaskCreateProgressPreparingWorkspace},
+		{TaskCreationStatusCreating, TaskCreateProgressStartingSession},
+		{TaskCreationStatusFailed, TaskCreateProgressStartingSession},
+	}, svc.taskRepo.creationSaves())
 	require.Equal(t, TaskCreationStatusFailed, svc.taskRepo.updatedTask.CreationStatus)
 	require.Equal(t, TaskCreateProgressStartingSession, svc.taskRepo.updatedTask.CreationStep)
 	require.Equal(t, "start task session: tmux failed", svc.taskRepo.updatedTask.CreationError)
@@ -644,6 +656,124 @@ func TestTaskServiceCreateTaskWithProgress_EmitsProgressStepsInOrder(t *testing.
 		TaskCreateProgressPreparingWorkspace,
 		TaskCreateProgressStartingSession,
 	}, steps)
+}
+
+// The record of a task being created says which step its creation is at, so
+// `rig task show` and every TUI can show it, and a creation the daemon stops
+// under is retried from there.
+func TestTaskServiceCreateTask_SavesEachStepAsItStartsThenReady(t *testing.T) {
+	for name, input := range map[string]CreateTaskInput{
+		"from a prompt": {Cwd: "/tmp/repo", Prompt: "add billing retry flow"},
+		"from a pull request": {
+			Cwd:      "/tmp/repo",
+			Provider: ProviderCodex,
+			Source: CreateTaskSource{
+				PullRequest: &RepoPullRequest{Number: 42, Title: "Auth rewrite", BranchName: "feat/auth"},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := newTestTaskService(t)
+			svc.providerRepo.suggestedName = "billing retry flow"
+
+			_, err := svc.service.CreateTaskWithProgress(t.Context(), input, nil)
+
+			require.NoError(t, err)
+			require.Equal(t, TaskCreationStatusCreating, svc.taskRepo.createdTask.CreationStatus)
+			require.Empty(t, svc.taskRepo.createdTask.CreationStep)
+			require.Equal(t, []creationSave{
+				{TaskCreationStatusCreating, TaskCreateProgressCreatingWorktree},
+				{TaskCreationStatusCreating, TaskCreateProgressPreparingWorkspace},
+				{TaskCreationStatusCreating, TaskCreateProgressStartingSession},
+				{TaskCreationStatusReady, ""},
+			}, svc.taskRepo.creationSaves())
+		})
+	}
+}
+
+// A step that cannot be saved does not run: the record would not say where
+// the creation is. The creation ends, so its task fails at that step rather
+// than stay as being created with nothing creating it.
+func TestTaskServiceCreateTask_FailsWhenAStepCannotBeSaved(t *testing.T) {
+	svc := newTestTaskService(t)
+	svc.providerRepo.suggestedName = "billing retry flow"
+	svc.taskRepo.updateErr = errors.New("database is locked")
+	svc.taskRepo.updateErrAt = 1
+
+	task, err := svc.service.CreateTaskWithProgress(t.Context(), CreateTaskInput{
+		Cwd:    "/tmp/repo",
+		Prompt: "add billing retry flow",
+	}, nil)
+
+	require.EqualError(t, err, "save creation step: database is locked")
+	require.Nil(t, svc.repoClient.createdTask)
+	require.Nil(t, svc.sessionClient.startedTask)
+	tasks, err := svc.service.ListTasks(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, task.ID, tasks[0].ID)
+	require.Equal(t, TaskCreationStatusFailed, tasks[0].CreationStatus)
+	require.Equal(t, TaskCreateProgressCreatingWorktree, tasks[0].CreationStep)
+	require.Equal(t, "save creation step: database is locked", tasks[0].CreationError)
+
+	// The task is retried from the step that did not run.
+	retried, err := svc.service.RetryTaskCreationWithProgress(t.Context(), task.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, TaskCreationStatusReady, retried.CreationStatus)
+	require.NotNil(t, svc.repoClient.createdTask)
+}
+
+// A task whose Session started but that could not be saved as ready fails at
+// starting the session. Its retry finds the Session running, leaves it alone
+// and marks the task ready.
+func TestTaskServiceCreateTask_FailsAtItsLastStepWhenItCannotBeSavedAsReady(t *testing.T) {
+	svc := newTestTaskService(t)
+	svc.providerRepo.suggestedName = "billing retry flow"
+	svc.taskRepo.updateErr = errors.New("database is locked")
+	svc.taskRepo.updateErrAt = 4
+
+	task, err := svc.service.CreateTaskWithProgress(t.Context(), CreateTaskInput{
+		Cwd:    "/tmp/repo",
+		Prompt: "add billing retry flow",
+	}, nil)
+
+	require.EqualError(t, err, "save task as ready: database is locked")
+	require.NotNil(t, svc.sessionClient.startedTask)
+	tasks, err := svc.service.ListTasks(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, TaskCreationStatusFailed, tasks[0].CreationStatus)
+	require.Equal(t, TaskCreateProgressStartingSession, tasks[0].CreationStep)
+	require.Equal(t, "save task as ready: database is locked", tasks[0].CreationError)
+
+	svc.sessionClient.startErr = fmt.Errorf("%w: %s", ErrTaskSessionExists, task.TmuxSession)
+	svc.workspace.setupCalled = false
+	retried, err := svc.service.RetryTaskCreationWithProgress(t.Context(), task.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, TaskCreationStatusReady, retried.CreationStatus)
+	require.False(t, svc.workspace.setupCalled, "the retry must not set the workspace up again")
+}
+
+// When the failure cannot be saved either, the record still says the task is
+// being created, and the error names both saves. The daemon fails such a task
+// when it next starts.
+func TestTaskServiceCreateTask_ReportsBothSavesWhenTheFailureCannotBeSavedEither(t *testing.T) {
+	svc := newTestTaskService(t)
+	svc.providerRepo.suggestedName = "billing retry flow"
+	svc.taskRepo.updateErr = errors.New("database is locked")
+
+	_, err := svc.service.CreateTaskWithProgress(t.Context(), CreateTaskInput{
+		Cwd:    "/tmp/repo",
+		Prompt: "add billing retry flow",
+	}, nil)
+
+	require.EqualError(
+		t,
+		err,
+		"save creation step: database is locked; persist task creation failure: database is locked",
+	)
+	tasks, listErr := svc.service.ListTasks(t.Context())
+	require.NoError(t, listErr)
+	require.Equal(t, TaskCreationStatusCreating, tasks[0].CreationStatus)
+	require.Empty(t, tasks[0].CreationStep)
 }
 
 func TestTaskServiceCreateTaskWithProgress_AllowsNilReporter(t *testing.T) {
@@ -1318,7 +1448,12 @@ func TestTaskServiceReconnectTaskSession_NeverSubmitsThePrompt(t *testing.T) {
 
 	require.NoError(t, svc.service.ReconnectTaskSession(t.Context(), created.ID))
 
+	// tmux reported no pane for the creation's launch, so the task has no
+	// agent session on record. Its agent got the prompt all the same, and
+	// the fresh one is launched without it.
+	require.Empty(t, svc.agentSessionsWithoutIDs())
 	require.Equal(t, []string{"codex"}, svc.sessionClient.startedLaunch.Command)
+	require.Empty(t, svc.sessionClient.startedLaunch.PrefillInput)
 	require.False(t, svc.sessionClient.startedLaunch.SubmitPrefill)
 }
 

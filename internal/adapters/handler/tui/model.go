@@ -27,9 +27,25 @@ type taskRow struct {
 	// loaded.
 	pullRequests  []core.PullRequest
 	unshippedWork core.UnshippedWork
-	// creating is the creation of the row's task while it runs in the
-	// background: the row shows its step and takes no action until it replies.
+	// creating is the creation of the row's task that this TUI started, while
+	// it runs in the background: the row shows its step and takes no action
+	// until it replies. A task something else is creating has none; its row
+	// goes by its record, as creationStep tells.
 	creating *rowCreation
+}
+
+// creationStep reports whether the row's task is being created, and the step
+// its creation is at. A creation this TUI started tells its step in its
+// events. One anything else started, as `rig task create` or another TUI
+// does, shows in the task's record, which every reload brings.
+func (row taskRow) creationStep() (core.TaskCreateProgressStep, bool) {
+	if row.creating != nil {
+		return row.creating.step, true
+	}
+	if row.task != nil && row.task.CreationStatus == core.TaskCreationStatusCreating {
+		return row.task.CreationStep, true
+	}
+	return "", false
 }
 
 // rowCreation is a task creation under way. Its id tells it apart, as its
@@ -470,7 +486,10 @@ func (m *model) startSpinner() tea.Cmd {
 // sub-rows, is working, or a task is being created.
 func (m model) anyWorking() bool {
 	for _, row := range m.rows {
-		if row.creating != nil || row.status != nil && row.status.Phase == core.TaskStatusPhaseWorking {
+		if _, creating := row.creationStep(); creating {
+			return true
+		}
+		if row.status != nil && row.status.Phase == core.TaskStatusPhaseWorking {
 			return true
 		}
 		for _, session := range agentSubRows(row) {
@@ -658,7 +677,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.selectedAgent = selectedAgent
 			m.clampAgentSelection()
 		}
-		return m, tea.Batch(m.afterTasksLoadedCmds(known)...)
+		// The reload may list a task something else is creating.
+		spinnerCmd := m.startSpinner()
+		return m, tea.Batch(append(m.afterTasksLoadedCmds(known), spinnerCmd)...)
 	case taskPullRequestsLoadedMsg:
 		// A refresh that fails keeps the pull requests and unshipped work
 		// loaded before.
@@ -1274,7 +1295,7 @@ func (m model) selectedBusy() bool {
 	if row == nil {
 		return false
 	}
-	if row.creating != nil || m.deleting[taskID(row.task)] {
+	if _, creating := row.creationStep(); creating || m.deleting[taskID(row.task)] {
 		return true
 	}
 	session := m.selectedAgentSession()

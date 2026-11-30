@@ -6,12 +6,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
 const (
 	hiddenConfigName = ".rig.yaml"
+	// defaultSetupTimeout is how long a setup script may run when the
+	// repository sets no seed.setup_timeout.
+	defaultSetupTimeout = 15 * time.Minute
 )
 
 type repoConfig struct {
@@ -20,7 +24,9 @@ type repoConfig struct {
 
 type seedConfig struct {
 	SetupScript string
-	Copy        []string
+	// SetupTimeout is how long the setup script may run before Rig stops it.
+	SetupTimeout time.Duration
+	Copy         []string
 }
 
 func loadRepoConfig(repoRoot string) (repoConfig, error) {
@@ -110,7 +116,7 @@ func parseSeed(doc *yaml.Node, configName string) (seedConfig, error) {
 	if seedNode.Kind != yaml.MappingNode {
 		return seedConfig{}, fmt.Errorf("invalid %s: seed must be a mapping", configName)
 	}
-	if err := validateAllowedKeys(seedNode, configName, "seed", "copy", "setup_script"); err != nil {
+	if err := validateAllowedKeys(seedNode, configName, "seed", "copy", "setup_script", "setup_timeout"); err != nil {
 		return seedConfig{}, err
 	}
 
@@ -124,9 +130,15 @@ func parseSeed(doc *yaml.Node, configName string) (seedConfig, error) {
 		return seedConfig{}, err
 	}
 
+	setupTimeout, err := parseSeedSetupTimeout(seedNode, configName)
+	if err != nil {
+		return seedConfig{}, err
+	}
+
 	return seedConfig{
-		Copy:        copyPaths,
-		SetupScript: setupScript,
+		Copy:         copyPaths,
+		SetupScript:  setupScript,
+		SetupTimeout: setupTimeout,
 	}, nil
 }
 
@@ -180,6 +192,23 @@ func parseSeedSetupScript(seedNode *yaml.Node, configName string) (string, error
 		}
 	}
 	return setupScript, nil
+}
+
+func parseSeedSetupTimeout(seedNode *yaml.Node, configName string) (time.Duration, error) {
+	setupTimeoutNode, ok, err := lookupMapping(seedNode, "setup_timeout", configName)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return defaultSetupTimeout, nil
+	}
+	// The tag is not checked: YAML reads 0 or 30 as a number, and those get
+	// the same answer as any other value that is not a positive duration.
+	setupTimeout, err := time.ParseDuration(setupTimeoutNode.Value)
+	if setupTimeoutNode.Kind != yaml.ScalarNode || err != nil || setupTimeout <= 0 {
+		return 0, fmt.Errorf("invalid %s: seed.setup_timeout must be a positive duration such as 30m", configName)
+	}
+	return setupTimeout, nil
 }
 
 func documentRoot(doc *yaml.Node, configName string) (*yaml.Node, error) {

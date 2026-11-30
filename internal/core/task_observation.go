@@ -47,6 +47,9 @@ type taskObservation struct {
 	// agentSessionMu serializes reading and writing agent sessions, because
 	// concurrent hook events can come from the same pane.
 	agentSessionMu sync.Mutex
+	// hookEvents tells its listeners of each hook event placed in an agent
+	// session.
+	hookEvents agentHookEventListeners
 }
 
 type taskObservationOptions struct {

@@ -153,6 +153,11 @@ type TaskCreateEvent struct {
 	Err      error                    `json:"-"`
 	Progress *TaskCreateProgressEvent `json:"progress,omitempty"`
 	Task     *Task                    `json:"task,omitempty"`
+	// Notice is set on the terminal event of a creation that succeeded with
+	// something its caller should know: what became of the task's prompt when
+	// it did not reach the agent as asked. The task exists and is ready all
+	// the same.
+	Notice string `json:"notice,omitempty"`
 }
 
 // TaskFrontend is the frontend-facing task application port used by the TUI.
@@ -245,13 +250,23 @@ type HookEventInput struct {
 //
 // Serve runs the daemon-side transports in the current process. This is used
 // only by the re-executed daemon child process, not by the TUI client path.
+// Several such processes can start at once, and all but one fail in Serve.
+// Serve calls beforeServing, when set, in the one that goes on to serve, before
+// it serves a frontend request or a hook event: it is for startup work that
+// must not run beside another daemon.
 type TaskDaemon interface {
 	Frontend() TaskFrontend
 	EnsureRunning(ctx context.Context) error
 	Stop(ctx context.Context) error
 	Restart(ctx context.Context) error
 	Status(ctx context.Context) (*TaskDaemonStatus, error)
-	Serve(ctx context.Context, service TaskService, hookRoutes []TaskDaemonHookRoute, stop func()) error
+	Serve(
+		ctx context.Context,
+		service TaskService,
+		hookRoutes []TaskDaemonHookRoute,
+		beforeServing func(context.Context),
+		stop func(),
+	) error
 }
 
 // TaskService is the task application port. It is the exact operation set the
@@ -321,10 +336,19 @@ type TaskService interface {
 	RemoveAgentSession(ctx context.Context, taskID string, agentSessionID string) error
 	// ReconnectTaskSession recreates a task's missing Session and restores its
 	// open agent sessions there, each resuming its current Provider session
-	// with its own provider, and launches the task's launch provider fresh
-	// when there is nothing to restore. It does nothing while the Session
-	// exists. Once the Session exists, an agent session that cannot be
-	// restored doesn't stop the others, and the error names each one.
+	// with its own provider, and launches the task's launch provider fresh,
+	// without the task's prompt, when there is nothing to restore.
+	//
+	// The fresh agent of one kind of task also gets the task's prompt: a task
+	// whose creation failed before any agent was launched for it, when its
+	// launch provider's agent reports that it takes input with a hook event.
+	// The prompt is pasted, never submitted, once the agent reports that
+	// event. ReconnectTaskSession does not wait for that, and reports nothing
+	// when the prompt cannot be pasted.
+	//
+	// It does nothing while the Session exists. Once the Session exists, an
+	// agent session that cannot be restored doesn't stop the others, and the
+	// error names each one. It never changes the task's creation status.
 	ReconnectTaskSession(ctx context.Context, taskID string) error
 	// GetProviderSetup returns the user's provider setup, or nil when provider
 	// setup has never completed.
@@ -658,7 +682,23 @@ type TmuxSessionClient interface {
 	// pane it launched in, or a zero pane when tmux did not report one. It
 	// returns ErrTaskSessionExists, and types nothing, when the session already
 	// exists.
+	//
+	// It types the launch's prefill input, and submits it when the launch
+	// says so, once the agent shows its ready marker. For a launch with a
+	// ready hook event it types nothing: it returns once the agent's command
+	// runs, and PrefillAgentPane types the input when the event arrives. A
+	// launch without prefill input returns once the command is typed. A
+	// launch that fails leaves no session behind.
 	StartTaskSession(ctx context.Context, task *Task, launch TaskSessionLaunchSpec) (TmuxPaneRef, error)
+	// PrefillAgentPane pastes input into the agent running in pane and, when
+	// submit is set, presses Enter there once, so the agent starts on it. It
+	// fails, typing nothing more, when the pane is gone or on another tmux
+	// server than this client reaches, when a shell rather than an agent is
+	// in the pane's foreground, or when the program there does not turn on
+	// bracketed paste, without which a multi-line input would not arrive as
+	// one paste. A pane with no recorded server is taken to be on this
+	// client's server. It never closes the pane or its session.
+	PrefillAgentPane(ctx context.Context, pane TmuxPaneRef, input []string, submit bool) error
 	// SplitAgentPane splits a new pane into the window of the task's tmux
 	// session that holds pane beside, or into its task window when beside is
 	// empty, beside the window's other panes, and launches the launch spec's

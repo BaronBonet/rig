@@ -687,12 +687,22 @@ type TaskSessionLaunchSpec struct {
 	AgentBinary string
 	// ReadyMarker is the terminal prompt marker emitted by the provider when it is
 	// ready to receive interactive input. The tmux session client waits for this
-	// marker before typing PrefillInput into the window.
+	// marker before typing PrefillInput into the window. It is not used when
+	// ReadyHookEvent is set.
 	ReadyMarker string
-	// PrefillInput is the text typed into the interactive provider after the
-	// command has started and the ReadyMarker has appeared. For create-task,
-	// this is the drafted task prompt that is placed into the fresh task
-	// session without being submitted.
+	// ReadyHookEvent is the hook event that shows the agent takes input, such
+	// as SessionStart, for a provider whose agent can show screens that are
+	// not its input box, such as a question it asks before it starts, where a
+	// marker would match too. When it is set, the tmux session client
+	// launches the agent and types nothing: core types PrefillInput into the
+	// agent's pane once that pane reports the event. Empty means the agent
+	// shows that it is ready with ReadyMarker.
+	ReadyHookEvent string
+	// PrefillInput is the text typed into the interactive provider once it is
+	// ready for it: after the ReadyMarker has appeared or, with
+	// ReadyHookEvent, after that event. For create-task, this is the drafted
+	// task prompt that is placed into the fresh task session without being
+	// submitted.
 	PrefillInput []string
 	// SubmitPrefill submits PrefillInput once it is typed, as pressing Enter
 	// would, so the agent starts on it at once. Core sets it only for an
