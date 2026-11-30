@@ -6,22 +6,33 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // sessionLauncher resolves a task's configured provider, prepares its
 // workspace, and starts or bootstraps its interactive session and the agents
 // in it. It is the one home for behaviour shared by task creation and session
 // reconnect: the configured-provider gate, the seed-then-bootstrap workspace
-// ordering, and recording the agent sessions it launches live here and nowhere
-// else.
+// ordering, launching an agent with its prompt, and recording the agent
+// sessions it launches live here and nowhere else.
 type sessionLauncher struct {
 	providers   map[Provider]ProviderClient
 	userConfig  UserConfigStore
 	workspace   TaskWorkspaceManager
 	tmuxSession TmuxSessionClient
-	// observation records the agent sessions the launcher starts.
+	// observation records the agent sessions the launcher starts, and tells
+	// it of their hook events.
 	observation          *taskObservation
 	enableWorkspaceSetup bool
+	// agentReadyWait, submitConfirmWait and pendingPromptLimit bound the waits
+	// of delivering a task's prompt to an agent that reports that it takes
+	// input with a hook event; see their defaults.
+	agentReadyWait     time.Duration
+	submitConfirmWait  time.Duration
+	pendingPromptLimit time.Duration
+	// startBackground runs work that goes on after the call that started it
+	// has returned, as delivering a prompt does.
+	startBackground func(func())
 }
 
 func newSessionLauncher(
@@ -39,6 +50,10 @@ func newSessionLauncher(
 		tmuxSession:          tmuxSession,
 		observation:          observation,
 		enableWorkspaceSetup: enableWorkspaceSetup,
+		agentReadyWait:       defaultAgentReadyWait,
+		submitConfirmWait:    defaultSubmitConfirmWait,
+		pendingPromptLimit:   defaultPendingPromptLimit,
+		startBackground:      func(work func()) { go work() },
 	}
 }
 
@@ -179,29 +194,142 @@ func (l *sessionLauncher) bootstrapWorkspace(
 }
 
 // startSession creates the task's tmux session and launches the task's launch
-// provider fresh in its task window, prefilling the task prompt and, when
-// submitPrompt is set, submitting it, then records the agent's agent session.
-func (l *sessionLauncher) startSession(ctx context.Context, task *Task, submitPrompt bool) (*Task, error) {
+// provider fresh in its task window, then records the agent's agent session.
+// The task's prompt is prefilled into the agent and, when submitPrompt is set,
+// submitted, as launchAgent describes. It returns a notice for the creation's
+// caller when the prompt did not reach the agent as asked, or "".
+//
+// The creation waits only so long for a prompt that is typed once the agent
+// reports that it takes input: see promptDelivery.await.
+func (l *sessionLauncher) startSession(ctx context.Context, task *Task, submitPrompt bool) (string, error) {
 	provider, providerClient, err := l.resolveProvider(ctx, task.Provider)
 	if err != nil {
-		return task, err
+		return "", err
 	}
 	if err := providerClient.EnsureTaskSessionEnvironment(ctx); err != nil {
-		return task, fmt.Errorf("ensure task session environment: %w", err)
+		return "", fmt.Errorf("ensure task session environment: %w", err)
 	}
 
 	launch, err := providerClient.BuildTaskSessionLaunchSpec(task)
 	if err != nil {
-		return task, fmt.Errorf("build task session launch spec: %w", err)
+		return "", fmt.Errorf("build task session launch spec: %w", err)
 	}
 	launch.SubmitPrefill = submitPrompt
-	pane, err := l.tmuxSession.StartTaskSession(ctx, task, launch)
+
+	// A creation waits for its agent's command to run, so one that never
+	// starts fails the creation.
+	delivery, err := l.launchAgent(ctx, task, provider, launch, true)
 	if err != nil {
-		return task, fmt.Errorf("start task session: %w", err)
+		return "", fmt.Errorf("start task session: %w", err)
+	}
+	if delivery == nil {
+		return "", nil
+	}
+	return delivery.await(ctx, l.agentReadyWait), nil
+}
+
+// launchAgent creates the task's Session with the launch's agent in its task
+// window and records the agent's agent session. A creation and a Reconnect
+// that launches fresh both launch through it, so a prompt reaches an agent in
+// one way.
+//
+// How the launch's prefill input gets to the agent depends on how the agent
+// shows that it takes input. With a ready marker, the tmux session client
+// types the input as part of starting the session, and input it cannot type
+// fails the launch. With a ready hook event, nothing is typed as the session
+// starts, and launchAgent returns the delivery that types the input once the
+// agent reports the event. It returns no delivery for a launch that leaves
+// nothing to deliver.
+//
+// awaitCommand matters for a launch with a delivery. Given such a launch with
+// its input, the tmux session client waits, once it has started the session,
+// for the agent's command to run, and fails the launch, leaving no Session,
+// when the command does not start in time. A creation launches with
+// awaitCommand, so that a command that never starts fails the creation. A
+// Reconnect launches without it: the tmux session client then gets the launch
+// without the input and returns once it has typed the command, as for a
+// launch without a prompt, so the launch takes no longer, and fails in no
+// other way, than one that delivers nothing. The delivery does not rely on
+// the wait: it types only after the ready event from the launch pane, and
+// PrefillAgentPane itself checks the pane's server, that bracketed paste is
+// on, and that an agent, not a shell, is in the foreground.
+func (l *sessionLauncher) launchAgent(
+	ctx context.Context,
+	task *Task,
+	provider Provider,
+	launch TaskSessionLaunchSpec,
+	awaitCommand bool,
+) (*promptDelivery, error) {
+	deliver := launch.ReadyHookEvent != "" && len(launch.PrefillInput) > 0
+
+	// Listening starts before the launch, so the agent's first hook event is
+	// heard however soon it comes.
+	var events *agentHookEventListener
+	stopListening := func() {}
+	if deliver {
+		events, stopListening = l.observation.hookEvents.listen(task.ID)
+	}
+	started := launch
+	if deliver && !awaitCommand {
+		started.PrefillInput = nil
+	}
+	pane, err := l.tmuxSession.StartTaskSession(ctx, task, started)
+	if err != nil {
+		stopListening()
+		return nil, err
 	}
 	l.recordLaunch(ctx, task, provider, pane)
+	if !deliver {
+		return nil, nil
+	}
 
-	return task, nil
+	return l.deliverPrompt(ctx, events, stopListening, pane, provider, launch), nil
+}
+
+// deliverPrompt starts the delivery of a launch's prefill input to the agent
+// Rig launched in pane, which types the input once the agent reports that it
+// takes input, and returns it. See promptDelivery.
+//
+// The delivery runs in the background, on a context that outlives the call
+// that launched the agent: a creation waits for it only so long and a
+// Reconnect not at all, and an agent that starts later, as one whose user
+// first answers its question does, still gets its prompt. A delivery ends
+// with the daemon, or once the agent has not started for pendingPromptLimit.
+//
+// The agent runs by now, so nothing here closes its pane or its Session: a
+// prompt that cannot be typed is a notice, not a failed launch.
+func (l *sessionLauncher) deliverPrompt(
+	ctx context.Context,
+	events *agentHookEventListener,
+	stopListening func(),
+	pane TmuxPaneRef,
+	provider Provider,
+	launch TaskSessionLaunchSpec,
+) *promptDelivery {
+	delivery := &promptDelivery{
+		events:     events,
+		agentHeard: make(chan struct{}),
+		done:       make(chan struct{}),
+		pane:       pane,
+		provider:   provider,
+		launch:     launch,
+	}
+	if pane.ID == "" {
+		// Without the pane, its hook events cannot be told from another
+		// pane's, and nothing can be typed into it: the delivery ends here.
+		stopListening()
+		delivery.result = promptDeliveryResult{outcome: promptNotTyped, err: errLaunchPaneUnknown}
+		close(delivery.done)
+		return delivery
+	}
+
+	deliveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.pendingPromptLimit)
+	l.startBackground(func() {
+		defer cancel()
+		defer stopListening()
+		delivery.run(deliveryCtx, l.tmuxSession, l.submitConfirmWait)
+	})
+	return delivery
 }
 
 // recordLaunch records the agent session of an agent the launcher started in
@@ -228,7 +356,7 @@ type agentSessionRestore struct {
 // its current Provider session with its own provider. An agent session whose
 // provider is no longer configured is skipped, and one with no Provider
 // session to resume ends. With nothing left to restore, restoreSession
-// launches the task's launch provider fresh, without a prompt.
+// launches the task's launch provider fresh: see launchFresh.
 //
 // It fails, creating nothing, when none of the agent sessions it would restore
 // can launch, or when the Session cannot be created. Once the Session exists,
@@ -362,7 +490,15 @@ func (l *sessionLauncher) prepareProvider(ctx context.Context, task *Task, provi
 }
 
 // launchFresh recreates the task's Session with its launch provider launched
-// fresh, without a prompt, in its task window, and records its agent session.
+// fresh, without the task's prompt, in its task window, and records its agent
+// session. It returns once the agent's command is typed.
+//
+// For a task whose creation failed before any agent was launched for it,
+// launchFresh also starts the delivery of the task's prompt, which types the
+// prompt once the agent reports that it takes input: see freshLaunchSpec. It
+// does not wait for the delivery, so that the caller can attach to the Session
+// and answer a question the agent asks before it starts, and nothing reports
+// a prompt the delivery could not type.
 func (l *sessionLauncher) launchFresh(ctx context.Context, task *Task) error {
 	provider, providerClient, err := l.resolveProvider(ctx, task.Provider)
 	if err != nil {
@@ -373,16 +509,76 @@ func (l *sessionLauncher) launchFresh(ctx context.Context, task *Task) error {
 	}
 	_ = l.bootstrapConfiguredProviders(ctx, task, provider)
 
-	launch, err := promptlessTaskSessionLaunchSpec(providerClient, task)
+	launch, err := l.freshLaunchSpec(ctx, providerClient, task)
 	if err != nil {
-		return fmt.Errorf("build task session launch spec: %w", err)
+		return err
 	}
-	pane, err := l.tmuxSession.StartTaskSession(ctx, task, launch)
-	if err != nil {
+	// A Reconnect neither waits for its agent's command to run nor loses the
+	// Session when it does not: its user is opening the Session to look.
+	if _, err := l.launchAgent(ctx, task, provider, launch, false); err != nil {
 		return fmt.Errorf("reconnect task session: %w", err)
 	}
-	l.recordLaunch(ctx, task, provider, pane)
 	return nil
+}
+
+// freshLaunchSpec builds the launch spec launchFresh launches: the launch of
+// the task's launch provider without the task's prompt.
+//
+// For one kind of task the spec also carries the prompt, never submitted, as
+// the input of a delivery: a task whose creation failed before any agent was
+// launched for it, when its provider's agent reports that it takes input with
+// a hook event. Such a task has a prompt, a failed creation, and no agent
+// session on record, open or ended. Every other launch stays without the
+// prompt:
+//
+//   - A task that has had an agent session is taken to have given that agent
+//     its prompt, and typing it again into a fresh agent would repeat work.
+//   - A task whose creation did not fail had its agent launched with the
+//     prompt, even when no agent session of it is on record, as when tmux did
+//     not report the agent's pane.
+//   - An agent that shows that it takes input with a marker gets its prompt
+//     typed by the tmux session client as the Session starts, which waits for
+//     the marker and removes the Session when it does not appear. A Reconnect
+//     must not wait so, or lose the Session its user is opening.
+//
+// It fails when the agent sessions of a task that may be owed its prompt
+// cannot be read. Launching without the prompt then would leave the user to
+// find and paste it, and launching with it could repeat work.
+func (l *sessionLauncher) freshLaunchSpec(
+	ctx context.Context,
+	providerClient ProviderClient,
+	task *Task,
+) (TaskSessionLaunchSpec, error) {
+	withoutPrompt := *task
+	withoutPrompt.Prompt = ""
+	launch, err := providerClient.BuildTaskSessionLaunchSpec(&withoutPrompt)
+	if err != nil {
+		return TaskSessionLaunchSpec{}, fmt.Errorf("build task session launch spec: %w", err)
+	}
+	// Submitting is the choice of the creation that asked for it, which a
+	// Reconnect is not.
+	launch.SubmitPrefill = false
+
+	if launch.ReadyHookEvent == "" || task.CreationStatus != TaskCreationStatusFailed ||
+		strings.TrimSpace(task.Prompt) == "" {
+		return launch, nil
+	}
+	latest, err := l.observation.tasks.LatestAgentSession(ctx, task.ID)
+	if err != nil {
+		return TaskSessionLaunchSpec{}, fmt.Errorf("read the task's agent sessions: %w", err)
+	}
+	if latest != nil {
+		return launch, nil
+	}
+
+	// The launch stays the one without the prompt. It only gains the input
+	// the provider prefills for the task's prompt, for the delivery.
+	withPrompt, err := providerClient.BuildTaskSessionLaunchSpec(task)
+	if err != nil {
+		return TaskSessionLaunchSpec{}, fmt.Errorf("build task session launch spec: %w", err)
+	}
+	launch.PrefillInput = withPrompt.PrefillInput
+	return launch, nil
 }
 
 // recordRestore moves a restored agent session to the pane its agent resumed

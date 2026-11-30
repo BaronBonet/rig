@@ -291,6 +291,17 @@ func (s *service) RefreshTaskWorkspaceHooks(ctx context.Context) []error {
 	return errs
 }
 
+// FailUnfinishedTaskCreations marks failed every task whose creation was still
+// running when the daemon last stopped, at the step it was at, so that it can
+// be retried from there. It is not part of the TaskService port; the daemon
+// runs it at startup, once it is the only daemon and before it serves, when no
+// creation can be running. Run beside a live daemon, it would fail the
+// creations that daemon is running. Failures leave a task shown as being
+// created but must not stop the daemon.
+func (s *service) FailUnfinishedTaskCreations(ctx context.Context) []error {
+	return s.creation.failUnfinished(ctx)
+}
+
 func (s *service) GetTaskActivity(ctx context.Context, taskID string, limit int) ([]TaskActivityEvent, error) {
 	return s.observation.GetTaskActivity(ctx, taskID, limit)
 }
@@ -396,14 +407,6 @@ func (s *service) reconnectTaskSession(ctx context.Context, taskID string) error
 	}
 
 	return s.launcher.restoreSession(ctx, task)
-}
-
-// promptlessTaskSessionLaunchSpec builds a fresh provider launch spec without
-// prefilling the original task prompt, for reconnects.
-func promptlessTaskSessionLaunchSpec(providerClient ProviderClient, task *Task) (TaskSessionLaunchSpec, error) {
-	launchTask := *task
-	launchTask.Prompt = ""
-	return providerClient.BuildTaskSessionLaunchSpec(&launchTask)
 }
 
 func (s *service) LatestTaskStatus(ctx context.Context, taskID string) (*TaskStatusUpdate, error) {

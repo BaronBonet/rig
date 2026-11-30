@@ -283,13 +283,13 @@ func TestTaskCreationSeam_SavesNewTasksOneAtATime(t *testing.T) {
 		saved = append(saved, task)
 		return nil
 	})
-	creation := &taskCreation{tasks: repo}
+	creation := &taskCreation{tasks: repo, operations: newTaskOperationCoordinator()}
 	newTask := func(existingTasks []*Task) (*Task, error) {
 		return &Task{RepoRoot: "/tmp/repo", Slug: uniqueTaskSlug("/tmp/repo", "retry loop", existingTasks)}, nil
 	}
 	done := make(chan error, 2)
 	save := func() {
-		_, err := creation.saveNewTask(t.Context(), newTask)
+		_, _, err := creation.saveNewTask(t.Context(), newTask)
 		done <- err
 	}
 

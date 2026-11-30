@@ -11,10 +11,12 @@ The task defaults to the directory Rig was launched from until you move the
 cursor, then to the repository of the highlighted task or agent. Press `ctrl+n`
 while writing the prompt to choose another repo; the list always includes the
 one Rig was launched from.
-The prompt is pasted into the agent but not sent. If the prompt names an issue
-or ticket, the provider looks it up with whatever read-only access you have
-given it (`gh`, or a Jira, Linear, YouTrack or Shortcut MCP server), so only
-give it tools you trust with your tickets.
+The prompt is pasted into the agent but not sent. When Claude first asks a
+question, such as whether to trust the new worktree's folder, the prompt is
+pasted once you have answered it (see [Architecture](#architecture)). If the
+prompt names an issue or ticket, the provider looks it up with whatever
+read-only access you have given it (`gh`, or a Jira, Linear, YouTrack or
+Shortcut MCP server), so only give it tools you trust with your tickets.
 
 To add another agent to a task, split a pane in its tmux session and run
 `claude` or `codex` there. Rig shows it as a sub-row of the task once you send
@@ -73,6 +75,11 @@ in words.
 | <img src="legend/status-failed.svg" height="22" alt="red ×"> | Creation failed; `R` retries it |
 | <img src="legend/status-removing.svg" height="22" alt="⊖"> | Being removed |
 
+A task that is being created shows the step its creation is at after its name,
+such as `preparing workspace`. Every open Rig shows it, whether the task was
+created there, in another Rig, or with `rig task create`. `enter`, `x` and `R`
+do nothing on its row until the task is ready or its creation has failed.
+
 | Pull requests | Meaning |
 |:-------------:|---------|
 | <img src="legend/pr-open.svg" height="22" alt="green ●#127"> | Open |
@@ -103,6 +110,17 @@ Paths must be repo-relative: absolute paths, `..` and globs are rejected.
 Symlinks inside copied directories are followed only when they stay inside the
 repository.
 
+The setup script has a time limit of 15 minutes. To change it, set
+`seed.setup_timeout` to a duration such as `30m`. When the limit is reached,
+creating the task fails and Rig stops the script and the processes it started.
+A process that has moved to its own session or process group, as a daemon
+does, is out of Rig's reach and keeps running.
+
+A background process that the script leaves attached to its output counts as
+the script still running, so Rig waits for it until the limit. To let the
+script finish, redirect that process's output, as in
+`my-server >/dev/null 2>&1 &`.
+
 ## Architecture
 
 Rig is split between a foreground terminal UI and a background task daemon. The
@@ -130,9 +148,68 @@ the TUI. Provider hook events are posted to the daemon's local HTTP hook
 server, which updates the agent session each event came from in SQLite and any
 active TUI subscriptions.
 
-Before pasting a new task's prompt, Rig waits for the provider executable to
-run in the foreground and its input prompt to appear. For Codex, it checks
-for Codex itself, even though the launch command uses `env` to set `CODEX_HOME`.
+The daemon saves each step of a creation on the task as the step starts:
+creating the worktree, preparing the workspace, then starting the session.
+While the creation runs, the daemon refuses every other operation on the
+task: reconnecting its session, retrying its creation, and removing it or one
+of its agents. So nothing can start the task's agent before the creation
+does. The creation is what gives the agent its prompt or, with Claude, leaves
+the prompt pending for an agent that has not started by the time the creation
+ends, as described below. A creation that fails before it launches an agent
+gives none the prompt; with Claude, opening the failed task does, as
+[Running More Agents](#running-more-agents) describes.
+
+A creation that is still running when the daemon stops ends with it. The next
+time the daemon starts, it marks each such task as failed at the step it was
+at, with the daemon's stop as the reason, and `R` retries it from that step. A
+task with no step saved, as one an older Rig was creating, is retried from
+starting the session if an agent has ever run in it, which leaves its worktree
+alone. Otherwise it is retried from preparing the workspace if its branch has
+a worktree, and from creating the worktree if not.
+
+Rig pastes a new task's prompt only once the agent takes input. It first
+waits up to two minutes for the provider's executable to run in the foreground
+of the task window, and a command that never starts fails the creation. What
+it waits for then depends on the provider:
+
+- **Codex**: within the same two minutes, Rig waits for Codex's input prompt
+  to appear on screen. It checks for Codex itself, even though the launch
+  command uses `env` to set `CODEX_HOME`.
+- **Claude Code**: Rig waits for Claude's `SessionStart` hook event from the
+  pane it launched Claude in. The screen does not count: Claude's `❯` also
+  marks the selected answer of the questions it asks before it starts, such as
+  whether to trust a new worktree's folder or to use a project's MCP servers,
+  and text typed there is lost, or answers the question. Claude runs no hook
+  while such a question is on screen, and `SessionStart` once the last one is
+  answered.
+
+With Claude, the creation waits up to 15 seconds for that event. After that
+the task is ready all the same, and its prompt stays pending: when you answer
+Claude's question and Claude starts, Rig pastes the prompt, and submits it if
+the creation asked for that. Rig pastes only once the agent has turned on
+bracketed paste, which Claude does a moment after it starts, so that a prompt
+of several lines arrives as one paste. It refuses to paste into a program that
+has not turned it on after five seconds. Rig presses Enter at most once, then
+waits up to 15 seconds for Claude's `UserPromptSubmit` event, which confirms
+that Claude received the prompt.
+
+A pending prompt lives in the daemon. It is lost if the daemon stops or
+restarts before the agent starts, and dropped after 24 hours. The agent's
+start is the first hook event from the pane Rig launched it in, which must be
+a Claude `SessionStart`. Any Claude process's counts, whatever started its
+session: also a Claude you start in that pane yourself after the first one
+exited, and one that resumes a conversation. Rig pastes nothing when the
+pane's first event is anything else, or comes from another provider's agent:
+the agent has been used already, or another agent runs in the pane now. That
+includes the `SessionEnd` that `/clear` and `/resume` send before their own
+`SessionStart`. When Rig does not hear the event at all, as when Claude's
+hooks do not reach the daemon, the prompt stays pending while Claude waits
+for input, and you paste it yourself; `c` copies it in the TUI.
+
+Once the agent runs, a prompt that Rig cannot paste never fails the creation
+or closes the session. The creation ends with a notice instead, which
+`rig task create` prints as a [warning](#command-line). The TUI does not show
+these notices.
 
 This split keeps the terminal UI responsive while task setup, provider
 sessions, and status collection continue in the background.
@@ -155,7 +232,9 @@ a *configured* provider. Each task has exactly one *active* provider at a time,
 and new tasks start with your *default* provider.
 
 If a provider's executable is not on your `PATH`, point Rig at it with
-`RIG_CODEX_BINARY` or `RIG_CLAUDE_BINARY`.
+`RIG_CODEX_BINARY` or `RIG_CLAUDE_BINARY`. A wrapper script set there must
+`exec` the agent: with a wrapper that stays in the pane's foreground as a
+shell, Rig sees a shell there and refuses to type the prompt.
 
 Provider setup is mandatory: the first time you launch `rig` (or whenever your
 provider config is missing or invalid) the TUI opens the setup screen before
@@ -335,8 +414,25 @@ by side in the order they started. Each resumes its own conversation with its
 own provider; your own split layout is not kept. Agents you exited stay gone.
 An agent whose provider is no longer configured is left out, and Rig names its
 conversation so you can resume it yourself. When no agent is left to restore,
-Rig launches the task's launch provider fresh. Reconnecting never changes the
-task's launch provider.
+Rig launches the task's launch provider fresh, without the task's prompt: a
+task that has had an agent is taken to have given it the prompt. Reconnecting
+never changes the task's launch provider. A task that is still being created
+has no session to reconnect yet, so Rig refuses to reconnect it until its
+creation ends.
+
+One fresh agent does get the prompt: that of a task whose creation failed
+before any agent was launched for it, as when its setup script failed, if its
+provider reports its start with a hook event, which Claude does. `enter` on
+such a task launches Claude and does not wait for it. Once Claude reports that
+it started, Rig pastes the prompt, as it does for a new task, and never
+submits it. Rig reports nothing when it cannot paste the prompt: the notices
+are a creation's. With Codex the fresh agent starts without the prompt, and
+`c` copies it in the TUI.
+
+Opening a failed task leaves it failed. `R` then retries its creation from the
+step that failed, and keeps the session that runs by now. After a setup
+failure that step copies the seed files and runs the setup script again, in
+the worktree where the agent may already be working.
 
 ## Command Line
 
@@ -369,6 +465,19 @@ session and shows up in the TUI.
   provider.
 - As in the TUI, the prompt is pasted into the new agent but not sent.
   `--submit` sends it, so the agent starts working at once.
+- When the prompt has not reached the agent as asked, the command prints a
+  `Warning:` line on stderr and still exits 0 with its usual output: the task
+  exists, so do not create it again. This happens with Claude:
+  - when Claude has not reported that it started within 15 seconds. Usually
+    it asks a question in the task's window, such as whether to trust the
+    folder: Rig pastes the prompt, and submits it with `--submit`, once you
+    answer and Claude starts, unless the daemon restarts first. If Claude is
+    already waiting for input there, Rig missed its start and you paste the
+    prompt yourself;
+  - when Claude did not confirm a submitted prompt within 15 seconds, so the
+    prompt may sit typed but unsent in the task's window;
+  - when the prompt could not be pasted, with the reason;
+  - when the agent was already in use, so Rig pasted nothing.
 - Run from inside a task's worktree, the new task records that task as its
   parent, even across repositories; `--no-parent` leaves it unlinked. In the
   TUI, a child task's row carries a `↳` and sits under its parent's row; a
@@ -384,7 +493,10 @@ session and shows up in the TUI.
 runtime status, and parent. `rig task show` describes one task, by ID or slug,
 with its worktree, branch, parent, and children; with no argument it describes
 the task whose worktree you are in. Slugs are unique only within a repository,
-so a slug that tasks in several repositories share needs the ID instead.
+so a slug that tasks in several repositories share needs the ID instead. For a
+task that is being created, `rig task show` names the step its creation is at,
+as in `creating (preparing the workspace)`, and for one whose creation failed,
+the step it failed at and why.
 
 `rig repo list` lists the repositories `--repo` can name: those of your tasks,
 plus every git repository directly inside your repo directories, which you
@@ -400,9 +512,10 @@ when there is none.
 `rig setup` installs a Rig skill for each configured provider. It teaches the
 agent to hand work off to a new task: find the repository with
 `rig repo list`, or ask you for its path; write a self-contained prompt;
-create the task with `--submit`; and report the new task back to you. It
-applies only when you ask for work in another repository or for a separate
-Rig task. The skill is installed for your user only, never into a repository:
+create the task with `--submit`; and report the new task back to you, with
+any warning the command printed. It applies only when you ask for work in
+another repository or for a separate Rig task. The skill is installed for
+your user only, never into a repository:
 
 - Claude Code: `~/.claude/skills/rig/SKILL.md` (under `$CLAUDE_CONFIG_DIR`
   when set)

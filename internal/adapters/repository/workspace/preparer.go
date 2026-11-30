@@ -50,6 +50,8 @@ func (p *preparer) SetupTaskWorkspace(ctx context.Context, task *core.Task, repo
 			RepoRoot:     repoRoot,
 			WorktreePath: task.WorktreePath,
 			ScriptPath:   repoConfig.Seed.SetupScript,
+			Timeout:      repoConfig.Seed.SetupTimeout,
+			StopGrace:    setupScriptStopGrace,
 		}, nil); err != nil {
 			return fmt.Errorf("setup script: %w", err)
 		}

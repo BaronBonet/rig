@@ -232,6 +232,49 @@ func TestTaskCreate_PrintsProgressToStderrAndTheTaskToStdout(t *testing.T) {
 		"Tmux session: frontend_call-the-new-endpoint\n", h.stdout.String())
 }
 
+// A creation's notice says that the task's prompt has not reached its agent
+// as asked. The task exists all the same, so the command succeeds with its
+// usual output, and the notice goes to stderr.
+func TestTaskCreate_PrintsTheCreationsNoticeAsAWarningAndStillSucceeds(t *testing.T) {
+	const notice = "the agent has not reported that it started. It may be waiting in the task's window"
+	created := core.TaskCreateEvent{Task: readyTask(), Notice: notice}
+
+	t.Run("as text", func(t *testing.T) {
+		plain := newCLIHarness(t)
+		plain.createStreams(core.TaskCreateEvent{Task: readyTask()})
+		require.NoError(t, plain.run(t.Context(), "create", "--submit", "call the new endpoint"))
+		h := newCLIHarness(t)
+		h.createStreams(append(allProgress(), created)...)
+
+		require.NoError(t, h.run(t.Context(), "create", "--submit", "call the new endpoint"))
+
+		require.Equal(t, "Suggesting a name…\n"+
+			"Creating the worktree…\n"+
+			"Preparing the workspace…\n"+
+			"Starting the session…\n"+
+			"Warning: "+notice+"\n", h.stderr.String())
+		require.Equal(t, plain.stdout.String(), h.stdout.String())
+		require.Contains(t, h.stdout.String(), "ID:           1760000000000000000\n")
+	})
+
+	t.Run("as JSON", func(t *testing.T) {
+		status := &core.TaskStatusUpdate{TaskID: "1760000000000000000", Phase: core.TaskStatusPhaseStarting}
+		plain := newCLIHarness(t)
+		plain.createStreams(core.TaskCreateEvent{Task: readyTask()})
+		plain.frontend.EXPECT().LatestTaskStatus(mock.Anything, "1760000000000000000").Return(status, nil)
+		require.NoError(t, plain.run(t.Context(), "create", "--json", "call the new endpoint"))
+		h := newCLIHarness(t)
+		h.createStreams(created)
+		h.frontend.EXPECT().LatestTaskStatus(mock.Anything, "1760000000000000000").Return(status, nil)
+
+		require.NoError(t, h.run(t.Context(), "create", "--json", "call the new endpoint"))
+
+		require.Equal(t, "Warning: "+notice+"\n", h.stderr.String())
+		require.JSONEq(t, plain.stdout.String(), h.stdout.String())
+		require.NotContains(t, h.stdout.String(), "notice")
+	})
+}
+
 func TestTaskCreate_PrintsTheParentOfALinkedTask(t *testing.T) {
 	linked := readyTask()
 	linked.ParentTaskID = "1750000000000000000"
@@ -437,6 +480,64 @@ func TestTaskCreate_FailsNamingTheTaskAndTheStepItFailedAt(t *testing.T) {
 	require.EqualError(t, err, `task "Call the new endpoint" (1760000000000000000) failed while preparing `+
 		`the workspace: setup workspace: setup script failed; retry it from the rig TUI`)
 	require.Empty(t, h.stdout.String())
+}
+
+// A setup script that fails or is stopped leaves its last output in the
+// cause. The hint to retry must not read as the end of that output.
+func TestTaskCreate_PutsTheRetryHintOnItsOwnLineAfterACauseOfSeveralLines(t *testing.T) {
+	h := newCLIHarness(t)
+	failed := readyTask()
+	failed.CreationStatus = core.TaskCreationStatusFailed
+	failed.CreationStep = core.TaskCreateProgressPreparingWorkspace
+	cause := errors.New("setup workspace: setup script \"scripts/setup.sh\" was stopped after 3s: " +
+		"it ran longer than its time limit\n" +
+		"last output:\n" +
+		"==> generating code\n" +
+		"Waiting for Flyway migrations to complete...")
+	h.createStreams(core.TaskCreateEvent{Err: cause, Task: failed})
+
+	err := h.run(t.Context(), "create", "call the new endpoint")
+
+	require.EqualError(t, err, `task "Call the new endpoint" (1760000000000000000) failed while preparing `+
+		`the workspace: setup workspace: setup script "scripts/setup.sh" was stopped after 3s: `+
+		"it ran longer than its time limit\n"+
+		"last output:\n"+
+		"==> generating code\n"+
+		"Waiting for Flyway migrations to complete...\n"+
+		"retry it from the rig TUI")
+	require.ErrorIs(t, err, cause)
+	require.Empty(t, h.stdout.String())
+}
+
+// A task whose record names no step still gets the hint, placed the same way.
+func TestTaskCreate_FailsNamingTheTaskWhenItsRecordNamesNoStep(t *testing.T) {
+	for name, test := range map[string]struct {
+		cause   string
+		wantErr string
+	}{
+		"a cause of one line": {
+			cause: "create worktree: exit status 128",
+			wantErr: `task "Call the new endpoint" (1760000000000000000) failed: ` +
+				`create worktree: exit status 128; retry it from the rig TUI`,
+		},
+		"a cause of several lines": {
+			cause: "create worktree: git worktree add failed\nfatal: invalid reference: feat/x",
+			wantErr: `task "Call the new endpoint" (1760000000000000000) failed: ` +
+				"create worktree: git worktree add failed\nfatal: invalid reference: feat/x\n" +
+				"retry it from the rig TUI",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newCLIHarness(t)
+			failed := readyTask()
+			failed.CreationStatus = core.TaskCreationStatusFailed
+			h.createStreams(core.TaskCreateEvent{Err: errors.New(test.cause), Task: failed})
+
+			err := h.run(t.Context(), "create", "call the new endpoint")
+
+			require.EqualError(t, err, test.wantErr)
+		})
+	}
 }
 
 func TestTaskCreate_FailsWithTheCauseWhenNoTaskWasCreated(t *testing.T) {

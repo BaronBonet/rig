@@ -105,6 +105,27 @@ func TestRepositorySetupAndBootstrapTaskWorkspace(t *testing.T) {
 	require.Equal(t, os.FileMode(0o640), hooksInfo.Mode().Perm())
 }
 
+// The script prints nothing, so the error is the same however slowly the
+// script starts.
+func TestSetupTaskWorkspace_StopsTheSetupScriptAtTheConfiguredTimeLimit(t *testing.T) {
+	t.Parallel()
+	repoRoot := t.TempDir()
+	require.NoError(t, os.WriteFile(
+		filepath.Join(repoRoot, ".rig.yaml"),
+		[]byte("seed:\n  setup_script: setup.sh\n  setup_timeout: 2s\n"),
+		0o644,
+	))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "setup.sh"), []byte("sleep 30\n"), 0o755))
+
+	err := New().SetupTaskWorkspace(context.Background(), &core.Task{
+		WorktreePath: t.TempDir(),
+		RepoRoot:     repoRoot,
+	}, repoRoot)
+
+	require.EqualError(t, err,
+		`setup script: setup script "setup.sh" was stopped after 2s: it ran longer than its time limit`)
+}
+
 func TestBootstrapTaskWorkspace_MergesIntoExistingFile(t *testing.T) {
 	worktree := t.TempDir()
 	manager := New()

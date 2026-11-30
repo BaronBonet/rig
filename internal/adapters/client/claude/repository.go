@@ -35,7 +35,6 @@ import (
 )
 
 const (
-	readyMarker           = "❯"
 	claudeHookPath        = "/claude-hook"
 	defaultClaudeHooksURL = "http://127.0.0.1:4124" + claudeHookPath
 	workspaceSettingsPath = ".claude/settings.local.json"
@@ -294,6 +293,12 @@ func (r *repository) BuildWorkspaceBootstrapSpec(_ *core.Task) (core.WorkspaceBo
 
 // BuildTaskSessionLaunchSpec starts Claude on the task's launch model and
 // reasoning level, when the task was launched on Claude and they are set.
+//
+// Claude shows that it takes input with its SessionStart hook event, not with
+// a marker on its screen: the ❯ of its input box also marks the selected
+// answer of the questions it asks before it starts, such as whether to trust
+// the folder, and is common in shell prompts. It runs no hook while such a
+// question is on screen, and SessionStart once the last one is answered.
 func (r *repository) BuildTaskSessionLaunchSpec(task *core.Task) (core.TaskSessionLaunchSpec, error) {
 	var prefillInput []string
 	if strings.TrimSpace(task.Prompt) != "" {
@@ -308,9 +313,9 @@ func (r *repository) BuildTaskSessionLaunchSpec(task *core.Task) (core.TaskSessi
 	command = appendEffortFlag(command, reasoningLevel)
 
 	return core.TaskSessionLaunchSpec{
-		Command:      command,
-		ReadyMarker:  readyMarker,
-		PrefillInput: prefillInput,
+		Command:        command,
+		ReadyHookEvent: core.HookEventSessionStart,
+		PrefillInput:   prefillInput,
 	}, nil
 }
 
@@ -330,8 +335,7 @@ func (r *repository) BuildReconnectTaskSessionLaunchSpec(
 
 	_, reasoningLevel := task.LaunchChoiceFor(core.ProviderClaude)
 	return core.TaskSessionLaunchSpec{
-		Command:     appendEffortFlag([]string{r.binary, "--resume", sessionID}, reasoningLevel),
-		ReadyMarker: readyMarker,
+		Command: appendEffortFlag([]string{r.binary, "--resume", sessionID}, reasoningLevel),
 	}, nil
 }
 

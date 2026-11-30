@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,8 @@ type fakeTaskService struct {
 	createSteps []core.TaskCreateProgressStep
 	createTask  *core.Task
 	createErr   error
+	// createNotice is the notice of a creation that succeeds.
+	createNotice string
 	// createInputs are the inputs CreateTaskStream received.
 	createInputs []core.CreateTaskInput
 
@@ -83,7 +86,7 @@ func newFakeTaskService() *fakeTaskService {
 
 func (f *fakeTaskService) taskCreateResult() (<-chan core.TaskCreateEvent, error) {
 	f.mu.Lock()
-	steps, task, err := f.createSteps, f.createTask, f.createErr
+	steps, task, notice, err := f.createSteps, f.createTask, f.createNotice, f.createErr
 	f.mu.Unlock()
 
 	events := make(chan core.TaskCreateEvent, len(steps)+1)
@@ -98,7 +101,7 @@ func (f *fakeTaskService) taskCreateResult() (<-chan core.TaskCreateEvent, error
 	if err != nil {
 		events <- core.TaskCreateEvent{Err: err, Task: task}
 	} else {
-		events <- core.TaskCreateEvent{Task: task}
+		events <- core.TaskCreateEvent{Task: task, Notice: notice}
 	}
 	close(events)
 
@@ -318,7 +321,7 @@ func startTestFrontend(t *testing.T, svc core.TaskService) *frontend {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- adapter.Serve(ctx, svc, nil, nil)
+		errCh <- adapter.Serve(ctx, svc, nil, nil, nil)
 	}()
 	waitForUnixSocketServer(t, socketPath)
 	t.Cleanup(func() {
@@ -794,6 +797,36 @@ func TestCreateTaskStreamRoundTrip(t *testing.T) {
 		require.Equal(t, []core.CreateTaskInput{input}, svc.createInputs)
 	})
 
+	t.Run("terminal task carries the creation's notice", func(t *testing.T) {
+		svc := newFakeTaskService()
+		svc.createSteps = []core.TaskCreateProgressStep{core.TaskCreateProgressStartingSession}
+		svc.createTask = &core.Task{ID: "task-1", CreationStatus: core.TaskCreationStatusReady}
+		svc.createNotice = "the agent has not reported that it started"
+
+		client := startTestFrontend(t, svc)
+
+		for name, stream := range map[string]func() (<-chan core.TaskCreateEvent, error){
+			"create": func() (<-chan core.TaskCreateEvent, error) {
+				return client.CreateTaskStream(context.Background(), core.CreateTaskInput{Cwd: "/tmp/repo"})
+			},
+			"retry": func() (<-chan core.TaskCreateEvent, error) {
+				return client.RetryTaskCreationStream(context.Background(), "task-1")
+			},
+		} {
+			events, err := stream()
+			require.NoError(t, err, name)
+
+			var got []core.TaskCreateEvent
+			for event := range events {
+				got = append(got, event)
+			}
+			require.Len(t, got, 2, name)
+			// Only the terminal event has the notice.
+			require.Empty(t, got[0].Notice, name)
+			require.Equal(t, core.TaskCreateEvent{Task: svc.createTask, Notice: svc.createNotice}, got[1], name)
+		}
+	})
+
 	t.Run("terminal error carries partial task for retry", func(t *testing.T) {
 		svc := newFakeTaskService()
 		svc.createSteps = []core.TaskCreateProgressStep{core.TaskCreateProgressSuggestingName}
@@ -1054,7 +1087,7 @@ func TestUnixSocketServer_SecuresSocketDirectoryAndSocketPermissions(t *testing.
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- adapter.Serve(ctx, newFakeTaskService(), nil, nil)
+		errCh <- adapter.Serve(ctx, newFakeTaskService(), nil, nil, nil)
 	}()
 	waitForUnixSocketServer(t, socketPath)
 
@@ -1068,6 +1101,111 @@ func TestUnixSocketServer_SecuresSocketDirectoryAndSocketPermissions(t *testing.
 
 	cancel()
 	require.NoError(t, <-errCh)
+}
+
+// The daemon runs its startup work holding the hook port, which only one
+// process can hold, and serves nothing until that work is done.
+func TestServe_RunsStartupWorkHoldingTheHookPortAndBeforeServing(t *testing.T) {
+	t.Parallel()
+
+	reserved, err := listenForHTTPHooks(t.Context(), "127.0.0.1:0")
+	require.NoError(t, err)
+	hookAddr := reserved.Addr().String()
+	require.NoError(t, reserved.Close())
+	socketPath := serverTestSocketPath(t)
+	adapter := New(Config{SocketPath: socketPath, HookListenAddr: hookAddr})
+
+	var runs atomic.Int32
+	var worked atomic.Bool
+	working, finishWork := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(finishWork) })
+	beforeServing := func(context.Context) {
+		runs.Add(1)
+		close(working)
+		<-finishWork
+		worked.Store(true)
+	}
+	// hookServed carries, for each hook event served, whether the startup
+	// work was done by then.
+	hookServed := make(chan bool, 1)
+	routes := []core.TaskDaemonHookRoute{{
+		Path: "/hook",
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hookServed <- worked.Load()
+			w.WriteHeader(http.StatusAccepted)
+		}),
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- adapter.Serve(ctx, newFakeTaskService(), routes, beforeServing, nil)
+	}()
+	t.Cleanup(func() {
+		finish()
+		cancel()
+		require.NoError(t, <-errCh)
+	})
+	select {
+	case <-working:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup work did not run")
+	}
+
+	// No other daemon can take the hook port, and no frontend is served.
+	second, err := listenForHTTPHooks(t.Context(), hookAddr)
+	if second != nil {
+		require.NoError(t, second.Close())
+	}
+	require.Error(t, err)
+	require.Error(t, probeSocketHealth(t.Context(), socketPath))
+	_, err = os.Stat(socketPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// A hook event sent meanwhile waits for the startup work.
+	hookEvent := httptestNewRequest(t, http.MethodPost, "http://"+hookAddr+"/hook", map[string]any{"ok": true})
+	hookSent := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(hookEvent)
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		hookSent <- err
+	}()
+	select {
+	case <-hookServed:
+		t.Fatal("a hook event was served during the startup work")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	finish()
+
+	require.True(t, <-hookServed)
+	require.NoError(t, <-hookSent)
+	waitForUnixSocketServer(t, socketPath)
+	require.Equal(t, int32(1), runs.Load())
+}
+
+// A daemon started beside a live one fails on the hook port the live one
+// holds. Its startup work must not run, as it would act on the tasks the live
+// daemon is working on, and the live daemon's socket must stay.
+func TestServe_SkipsStartupWorkWhenAnotherDaemonHoldsTheHookPort(t *testing.T) {
+	t.Parallel()
+
+	live, err := listenForHTTPHooks(t.Context(), "127.0.0.1:0")
+	require.NoError(t, err)
+	defer live.Close()
+	socketPath := serverTestSocketPath(t)
+	require.NoError(t, os.WriteFile(socketPath, nil, 0o600))
+	adapter := New(Config{SocketPath: socketPath, HookListenAddr: live.Addr().String()})
+	ran := false
+
+	err = adapter.Serve(t.Context(), newFakeTaskService(), nil, func(context.Context) { ran = true }, nil)
+
+	require.ErrorContains(t, err, "listen for task daemon hook ingestion")
+	require.False(t, ran)
+	_, err = os.Stat(socketPath)
+	require.NoError(t, err)
 }
 
 func TestAuthorizeUnixSocketPeerUIDAllowsOnlyMatchingUID(t *testing.T) {

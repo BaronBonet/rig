@@ -32,7 +32,9 @@ func newTaskCreateCommand(deps Dependencies) *cobra.Command {
 		Long: "Create a task the way the TUI does, in its own worktree and tmux session, and print it once it " +
 			"is ready. It never attaches your terminal to the task.\n\n" +
 			"The prompt is the argument, or stdin when the argument is - or absent and stdin is not a " +
-			"terminal. It is pasted into the new agent without being sent, unless --submit is given.\n\n" +
+			"terminal. It is pasted into the new agent without being sent, unless --submit is given. " +
+			"When the prompt has not reached the agent as asked, a warning on stderr says so and the " +
+			"command still succeeds: the task exists.\n\n" +
 			"Run inside a task's worktree, the new task records that task as its parent, in whatever " +
 			"repository the new task is, unless --no-parent is given.",
 		Args: cobra.MaximumNArgs(1),
@@ -156,7 +158,10 @@ func readPrompt(deps Dependencies, args []string) (string, error) {
 }
 
 // awaitCreatedTask reports each creation step to progress as it starts and
-// returns the task once it is ready.
+// returns the task once it is ready. A creation that succeeded with a notice,
+// such as a prompt that has not reached the agent yet, is reported to progress
+// as a warning: the task exists, so the command still succeeds, and creating
+// it again would duplicate it.
 func awaitCreatedTask(
 	ctx context.Context,
 	events <-chan core.TaskCreateEvent,
@@ -177,6 +182,9 @@ func awaitCreatedTask(
 			case event.Err != nil:
 				return nil, taskCreationFailed(event.Task, event.Err)
 			case event.Task != nil:
+				if event.Notice != "" {
+					fmt.Fprintf(progress, "Warning: %s\n", event.Notice)
+				}
 				return event.Task, nil
 			case event.Progress != nil:
 				fmt.Fprintln(progress, creationStepProgress(event.Progress.Step))
@@ -198,21 +206,24 @@ func stoppedWaiting(ctx context.Context) error {
 
 // taskCreationFailed is the error of a creation that failed. Once its task
 // record exists, the error names the task and the step it failed at, which
-// the TUI retries it from.
+// the TUI retries it from, and ends with the hint to retry it there.
+//
+// The hint follows a one-line cause on its line. After a cause of several
+// lines, as one that ends with a setup script's last output, it gets a line
+// of its own, so that it does not read as the end of that output.
 func taskCreationFailed(task *core.Task, cause error) error {
 	if task == nil {
 		return cause
 	}
-	name := fmt.Sprintf("task %q (%s)", task.DisplayName, task.ID)
-	if task.CreationStep == "" {
-		return fmt.Errorf("%s failed: %w; retry it from the rig TUI", name, cause)
+	failed := fmt.Sprintf("task %q (%s) failed", task.DisplayName, task.ID)
+	if task.CreationStep != "" {
+		failed += " while " + creationStepPhrase(task.CreationStep)
 	}
-	return fmt.Errorf(
-		"%s failed while %s: %w; retry it from the rig TUI",
-		name,
-		creationStepPhrase(task.CreationStep),
-		cause,
-	)
+	beforeHint := "; "
+	if strings.Contains(cause.Error(), "\n") {
+		beforeHint = "\n"
+	}
+	return fmt.Errorf("%s: %w%sretry it from the rig TUI", failed, cause, beforeHint)
 }
 
 // creationStepProgress is the progress line of a creation step starting.

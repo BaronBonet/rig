@@ -70,6 +70,7 @@ func (a *adapter) Serve(
 	ctx context.Context,
 	service core.TaskService,
 	hookRoutes []core.TaskDaemonHookRoute,
+	beforeServing func(context.Context),
 	stop func(),
 ) error {
 	if a == nil {
@@ -81,6 +82,7 @@ func (a *adapter) Serve(
 		hookListenAddr: a.cfg.HookListenAddr,
 		service:        service,
 		hookRoutes:     hookRoutes,
+		beforeServing:  beforeServing,
 		stop:           stop,
 	}
 

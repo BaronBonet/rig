@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -365,6 +366,85 @@ func TestReconnect_LaunchesTheLaunchProviderFreshOnTheTasksLaunchChoice(t *testi
 	require.Empty(t, svc.claudeRepo.launchTask.Prompt)
 	require.Equal(t, "opus", svc.claudeRepo.launchTask.Model)
 	require.Equal(t, "high", svc.claudeRepo.launchTask.ReasoningLevel)
+}
+
+// failedBeforeItsAgentRan makes the harness's only task one whose creation
+// failed while its workspace was being prepared, as when its repository's
+// setup script failed: it has a prompt, and no Session and no agent session,
+// as no agent was launched for it.
+func (h *testTaskServiceHarness) failedBeforeItsAgentRan(provider Provider) *Task {
+	failed := failedTaskFixture(TaskCreateProgressPreparingWorkspace)
+	failed.Provider = provider
+	h.taskRepo.listTasks = []*Task{failed}
+	h.loseSession()
+	return cloneTask(failed)
+}
+
+// requireCreationStillFailed checks that the task's record is as its failed
+// creation left it, and that nothing saved it since.
+func (h *testTaskServiceHarness) requireCreationStillFailed(t *testing.T, failed *Task) {
+	t.Helper()
+	tasks, err := h.service.ListTasks(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []*Task{failed}, tasks)
+	require.Equal(t, TaskCreationStatusFailed, tasks[0].CreationStatus)
+	require.Zero(t, h.taskRepo.updateCount)
+}
+
+// retryFinishes retries the task's creation once its Session runs, as it does
+// after a Reconnect, and checks that the retry makes the task ready.
+func (h *testTaskServiceHarness) retryFinishes(t *testing.T, failed *Task) {
+	t.Helper()
+	h.sessionClient.startErr = fmt.Errorf("%w: %s", ErrTaskSessionExists, failed.TmuxSession)
+	task, err := h.service.RetryTaskCreationWithProgress(t.Context(), failed.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, TaskCreationStatusReady, task.CreationStatus)
+	require.Empty(t, task.CreationError)
+}
+
+// Codex shows that it takes input with a marker on its screen, and a prompt
+// in its launch would have the tmux client wait for the marker and remove the
+// Session when it does not appear. A Reconnect does neither: it launches
+// Codex without the prompt, also for a task whose creation failed before any
+// agent was launched for it.
+func TestReconnect_LaunchesAProviderWithAReadyMarkerWithoutThePromptOfATaskWhoseAgentNeverRan(t *testing.T) {
+	svc := newAgentSessionHarness(t)
+	failed := svc.failedBeforeItsAgentRan(ProviderCodex)
+
+	require.NoError(t, svc.service.ReconnectTaskSession(t.Context(), failed.ID))
+
+	require.Equal(t, TaskSessionLaunchSpec{
+		Command:     []string{"codex"},
+		ReadyMarker: "›",
+	}, svc.sessionClient.startedLaunch)
+	require.Empty(t, svc.providerRepo.launchTask.Prompt)
+	require.Empty(t, svc.sessionClient.panePrefills())
+	// The failed creation may not have got as far as Codex's files and
+	// session environment. Its setup script is not run again.
+	require.Equal(t, 1, svc.providerRepo.sessionEnvCalls)
+	require.True(t, svc.workspace.bootstrapCalled)
+	require.False(t, svc.workspace.setupCalled)
+
+	// The task stays failed, and R still finishes its creation.
+	svc.requireCreationStillFailed(t, failed)
+	svc.retryFinishes(t, failed)
+}
+
+// Without knowing whether an agent was ever launched for the task, Rig
+// launches nothing: an agent launched without the prompt would leave its user
+// to find and paste it, and one that got it a second time could repeat work.
+// The next Reconnect starts over.
+func TestReconnect_FailsWithNothingLaunchedWhenTheAgentSessionsOfATaskOwedItsPromptCannotBeRead(t *testing.T) {
+	svc := newAgentSessionHarness(t)
+	svc.claudeRepo.readyHookEvent = HookEventSessionStart
+	failed := svc.failedBeforeItsAgentRan(ProviderClaude)
+	svc.taskRepo.latestAgentSessionErr = errors.New("database is locked")
+
+	err := svc.service.ReconnectTaskSession(t.Context(), failed.ID)
+
+	require.EqualError(t, err, "read the task's agent sessions: database is locked")
+	require.Nil(t, svc.sessionClient.startedTask)
+	svc.requireCreationStillFailed(t, failed)
 }
 
 func TestReconnect_LaunchesTheLaunchProviderFreshWhenItsOnlyAgentIsSkipped(t *testing.T) {

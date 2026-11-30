@@ -76,7 +76,8 @@ func newAgentSessionID() string {
 // Rig cannot place in a pane stay unattributed. Attribution is best-effort,
 // like recovered activity: a failure leaves the event unattributed and never
 // fails the hook. The activity is recorded either way, and only a failure to
-// record it fails the hook.
+// record it fails the hook. Whoever listens for the task's hook events is told
+// of an event that was placed.
 func (o *taskObservation) recordAgentSession(
 	ctx context.Context,
 	task *Task,
@@ -95,7 +96,15 @@ func (o *taskObservation) recordAgentSession(
 
 	agentSessionID := ""
 	if attributable {
-		agentSessionID, _ = o.placeHookEvent(ctx, task, input, update, source, changes)
+		placement, _ := o.placeHookEvent(ctx, task, input, update, source, changes)
+		agentSessionID = placement.agentSessionID
+		if agentSessionID != "" {
+			o.hookEvents.tell(task.ID, agentHookEvent{
+				pane:     placement.pane,
+				provider: input.Provider,
+				name:     strings.TrimSpace(input.EventName),
+			})
+		}
 	}
 	// A subagent's prompt is the instruction its parent gave it, such as a
 	// Codex subagent's, not the user's, so it is no agent session's latest
@@ -158,9 +167,22 @@ func (o *taskObservation) traceHookEvent(
 	return hookEventSource{trace: trace, snapshot: snapshot}, true
 }
 
+// hookEventPlacement is where a hook event was placed: the agent session that
+// took it, and the pane that agent session's agent runs in. It is zero for an
+// event that stayed unattributed.
+type hookEventPlacement struct {
+	agentSessionID string
+	pane           TmuxPaneRef
+}
+
+// placedIn is the placement of an event the agent session took.
+func placedIn(session AgentSession) hookEventPlacement {
+	return hookEventPlacement{agentSessionID: session.ID, pane: session.paneRef()}
+}
+
 // placeHookEvent places a traced hook event in an agent session and applies
-// it. It returns the ID of the agent session that took the event, or empty
-// when the event stayed unattributed. Callers hold agentSessionMu.
+// it. It returns where the event was placed, or a zero placement when the
+// event stayed unattributed. Callers hold agentSessionMu.
 func (o *taskObservation) placeHookEvent(
 	ctx context.Context,
 	task *Task,
@@ -168,10 +190,10 @@ func (o *taskObservation) placeHookEvent(
 	update *TaskStatusUpdate,
 	source hookEventSource,
 	changes agentSessionChanges,
-) (string, error) {
+) (hookEventPlacement, error) {
 	switch {
 	case strings.TrimSpace(input.EventName) == HookEventSessionEnd:
-		return "", o.recordSessionEnd(ctx, task, input, source, changes)
+		return o.recordSessionEnd(ctx, task, input, source, changes)
 	case source.trace.pane != "":
 		return o.recordPaneEvent(ctx, task, input, update, source.trace.server, source.trace.pane, true, changes)
 	case input.Provider == ProviderCodex:
@@ -197,15 +219,15 @@ func (o *taskObservation) recordClaudeOutsidePaneEvent(
 	input HookEventInput,
 	update *TaskStatusUpdate,
 	changes agentSessionChanges,
-) (string, error) {
+) (hookEventPlacement, error) {
 	providerSessionID := strings.TrimSpace(input.SessionID)
 	providerClient := o.providers[input.Provider]
 	if providerSessionID == "" || providerClient == nil {
-		return "", nil
+		return hookEventPlacement{}, nil
 	}
 	sessions, err := o.tasks.ListOpenAgentSessions(ctx, task.ID)
 	if err != nil {
-		return "", fmt.Errorf("list open agent sessions: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("list open agent sessions: %w", err)
 	}
 	if bound := boundAgentSession(sessions, input.Provider, providerSessionID); bound != nil {
 		return o.applyAgentSessionEvent(ctx, *bound, input, update, false, changes)
@@ -213,7 +235,7 @@ func (o *taskObservation) recordClaudeOutsidePaneEvent(
 
 	history, err := o.tasks.ListTaskProviderSessions(ctx, task.ID)
 	if err != nil {
-		return "", fmt.Errorf("list provider sessions: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("list provider sessions: %w", err)
 	}
 	for _, session := range sessions {
 		if session.TmuxPane == "" || session.Provider != input.Provider {
@@ -228,7 +250,7 @@ func (o *taskObservation) recordClaudeOutsidePaneEvent(
 		session.ProviderSessionID = ""
 		return o.applyAgentSessionEvent(ctx, session, input, update, false, changes)
 	}
-	return "", nil
+	return hookEventPlacement{}, nil
 }
 
 // agentSessionChanges collects the tasks whose agent sessions one hook event
@@ -392,16 +414,17 @@ func resolveSessionEnd(
 // a pane, or one whose task's Session is gone: the daemon ends a conversation
 // it holds up to 30 minutes after its agent was lost with the Session, a
 // killed Session's agents end theirs as they exit, and Reconnect could then no
-// longer restore them. Callers hold agentSessionMu.
+// longer restore them. It returns the event's placement in the candidate it
+// found, whether or not the event ended it. Callers hold agentSessionMu.
 func (o *taskObservation) recordSessionEnd(
 	ctx context.Context,
 	task *Task,
 	input HookEventInput,
 	source hookEventSource,
 	changes agentSessionChanges,
-) error {
+) (hookEventPlacement, error) {
 	if source.sessionLost {
-		return nil
+		return hookEventPlacement{}, nil
 	}
 	trace := source.trace
 	var session *AgentSession
@@ -409,7 +432,7 @@ func (o *taskObservation) recordSessionEnd(
 	case trace.pane != "":
 		existing, err := o.tasks.OpenAgentSessionOnPane(ctx, trace.server, trace.pane)
 		if err != nil {
-			return fmt.Errorf("find agent session on pane: %w", err)
+			return hookEventPlacement{}, fmt.Errorf("find agent session on pane: %w", err)
 		}
 		if existing != nil && existing.TaskID == task.ID && existing.Provider == input.Provider {
 			session = existing
@@ -417,7 +440,7 @@ func (o *taskObservation) recordSessionEnd(
 	case input.Provider == ProviderCodex:
 		sessions, err := o.tasks.ListOpenAgentSessions(ctx, task.ID)
 		if err != nil {
-			return fmt.Errorf("list open agent sessions: %w", err)
+			return hookEventPlacement{}, fmt.Errorf("list open agent sessions: %w", err)
 		}
 		var untrusted []AgentSession
 		for _, open := range sessions {
@@ -428,17 +451,17 @@ func (o *taskObservation) recordSessionEnd(
 		session = boundAgentSession(untrusted, input.Provider, strings.TrimSpace(input.SessionID))
 	}
 	if session == nil {
-		return nil
+		return hookEventPlacement{}, nil
 	}
 	outcome := resolveSessionEnd(input.Provider, input.EndReason, session.ProviderSessionID, input.SessionID)
 	if outcome != sessionEndEnded {
-		return nil
+		return placedIn(*session), nil
 	}
 	if err := o.tasks.EndAgentSession(ctx, session.ID, hookEventTime(input)); err != nil {
-		return fmt.Errorf("end agent session: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("end agent session: %w", err)
 	}
 	changes[session.TaskID] = true
-	return nil
+	return placedIn(*session), nil
 }
 
 // taskSessionLost reports whether the task's Session is gone, or tmux could
@@ -562,11 +585,11 @@ func (o *taskObservation) recordCodexFallbackEvent(
 	update *TaskStatusUpdate,
 	snapshot *TmuxSnapshot,
 	changes agentSessionChanges,
-) (string, error) {
+) (hookEventPlacement, error) {
 	providerSessionID := strings.TrimSpace(input.SessionID)
 	sessions, err := o.tasks.ListOpenAgentSessions(ctx, task.ID)
 	if err != nil {
-		return "", fmt.Errorf("list open agent sessions: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("list open agent sessions: %w", err)
 	}
 	if bound := boundAgentSession(sessions, input.Provider, providerSessionID); bound != nil {
 		return o.applyAgentSessionEvent(ctx, *bound, input, update, false, changes)
@@ -575,7 +598,7 @@ func (o *taskObservation) recordCodexFallbackEvent(
 	if snapshot != nil {
 		pane, found, err := o.untrackedProviderPane(ctx, task, input.Provider, *snapshot)
 		if err != nil {
-			return "", err
+			return hookEventPlacement{}, err
 		}
 		if found {
 			return o.recordPaneEvent(ctx, task, input, update, snapshot.Server, pane, false, changes)
@@ -584,7 +607,7 @@ func (o *taskObservation) recordCodexFallbackEvent(
 	}
 
 	if providerSessionID == "" || !movesAgentSession(input) {
-		return "", nil
+		return hookEventPlacement{}, nil
 	}
 	var untrusted []AgentSession
 	for _, session := range sessions {
@@ -593,7 +616,7 @@ func (o *taskObservation) recordCodexFallbackEvent(
 		}
 	}
 	if len(untrusted) != 1 {
-		return "", nil
+		return hookEventPlacement{}, nil
 	}
 	return o.applyAgentSessionEvent(ctx, untrusted[0], input, update, false, changes)
 }
@@ -655,10 +678,10 @@ func (o *taskObservation) untrackedProviderPane(
 	return untracked[0], true, nil
 }
 
-// recordPaneEvent applies an event placed in a pane and returns the ID of the
-// agent session that took it. The pane's open agent session takes the event
-// unless it belongs to another task or provider, in which case it ended when
-// the pane's agent changed and a new agent session opens.
+// recordPaneEvent applies an event placed in a pane and returns its placement
+// in the agent session that took it. The pane's open agent session takes the
+// event unless it belongs to another task or provider, in which case it ended
+// when the pane's agent changed and a new agent session opens.
 func (o *taskObservation) recordPaneEvent(
 	ctx context.Context,
 	task *Task,
@@ -668,14 +691,14 @@ func (o *taskObservation) recordPaneEvent(
 	pane string,
 	trusted bool,
 	changes agentSessionChanges,
-) (string, error) {
+) (hookEventPlacement, error) {
 	existing, err := o.tasks.OpenAgentSessionOnPane(ctx, server, pane)
 	if err != nil {
-		return "", fmt.Errorf("find agent session on pane: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("find agent session on pane: %w", err)
 	}
 	if existing != nil && (existing.TaskID != task.ID || existing.Provider != input.Provider) {
 		if err := o.tasks.EndAgentSession(ctx, existing.ID, hookEventTime(input)); err != nil {
-			return "", fmt.Errorf("end replaced agent session: %w", err)
+			return hookEventPlacement{}, fmt.Errorf("end replaced agent session: %w", err)
 		}
 		changes[existing.TaskID] = true
 		existing = nil
@@ -698,10 +721,10 @@ func (o *taskObservation) recordPaneEvent(
 		session.Status = agentSessionStatusFromUpdate(*update)
 	}
 	if err := o.tasks.CreateAgentSession(ctx, session); err != nil {
-		return "", fmt.Errorf("create agent session: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("create agent session: %w", err)
 	}
 	changes[task.ID] = true
-	return session.ID, nil
+	return placedIn(session), nil
 }
 
 // recordLaunchedAgentSession records the agent session of an agent Rig has
@@ -912,7 +935,7 @@ func (o *taskObservation) createLaunchedAgentSession(
 }
 
 // applyAgentSessionEvent applies an event to the agent session it was placed
-// in and returns that agent session's ID. SessionStart and UserPromptSubmit
+// in and returns that placement. SessionStart and UserPromptSubmit
 // move the agent session to the event's Provider session, and so does the
 // first event of an agent session that has none yet, as one Rig launched has.
 // Any other event from a Provider session that is not the current one is
@@ -925,7 +948,7 @@ func (o *taskObservation) applyAgentSessionEvent(
 	update *TaskStatusUpdate,
 	trusted bool,
 	changes agentSessionChanges,
-) (string, error) {
+) (hookEventPlacement, error) {
 	changed := false
 	if trusted && !session.PaneTrusted {
 		session.PaneTrusted = true
@@ -954,13 +977,13 @@ func (o *taskObservation) applyAgentSessionEvent(
 	}
 
 	if !changed {
-		return session.ID, nil
+		return placedIn(session), nil
 	}
 	if err := o.tasks.UpdateAgentSession(ctx, session); err != nil {
-		return "", fmt.Errorf("update agent session: %w", err)
+		return hookEventPlacement{}, fmt.Errorf("update agent session: %w", err)
 	}
 	changes[session.TaskID] = true
-	return session.ID, nil
+	return placedIn(session), nil
 }
 
 // movesAgentSession reports whether an event starts or continues the agent's

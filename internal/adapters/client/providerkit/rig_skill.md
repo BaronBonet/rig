@@ -65,6 +65,8 @@ EOF
   10 minutes.
 - If the command is interrupted or times out, the daemon is still creating the task. Check
   `rig task list` before trying again: never create the same task twice.
+- A `Warning:` line on stderr with exit status 0 means the task exists, so never create it again: pass
+  the warning on to the user.
 - If creation fails after the task exists, the error names the task and the step it failed at. The user
   retries it from the Rig TUI.
 

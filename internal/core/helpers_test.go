@@ -105,6 +105,27 @@ type taskRepositoryState struct {
 	// savedPullRequests are the pull requests last saved for each task.
 	savedPullRequests       map[string]TaskPullRequests
 	saveTaskPullRequestsErr error
+	// updatedTasks are the tasks UpdateTask saved, in order.
+	updatedTasks []*Task
+	// latestAgentSessionErr fails every LatestAgentSession.
+	latestAgentSessionErr error
+}
+
+// creationSave is the creation status and step one save of a task's record
+// carried.
+type creationSave struct {
+	status TaskCreationStatus
+	step   TaskCreateProgressStep
+}
+
+// creationSaves are the creation status and step of each UpdateTask, in
+// order.
+func (s *taskRepositoryState) creationSaves() []creationSave {
+	saves := make([]creationSave, 0, len(s.updatedTasks))
+	for _, task := range s.updatedTasks {
+		saves = append(saves, creationSave{task.CreationStatus, task.CreationStep})
+	}
+	return saves
 }
 
 type repoClientState struct {
@@ -193,6 +214,29 @@ type sessionClientState struct {
 	// pane off the server, unless closePaneErr fails it.
 	closePaneErr error
 	closedPanes  []TmuxPaneRef
+	// PrefillAgentPane types nothing and fails when its context is done, as
+	// the tmux client does, whose every command then fails. Otherwise it
+	// records each call in prefills, then fails with prefillErr when it is
+	// set, or else runs prefilled once the input is typed, before it returns,
+	// as the agent receiving it would.
+	prefillErr error
+	prefills   []agentPanePrefill
+	prefilled  func(agentPanePrefill)
+}
+
+// agentPanePrefill is one input PrefillAgentPane was asked to type.
+type agentPanePrefill struct {
+	pane   TmuxPaneRef
+	input  []string
+	submit bool
+}
+
+// panePrefills returns the inputs PrefillAgentPane was asked to type, in
+// order.
+func (s *sessionClientState) panePrefills() []agentPanePrefill {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.prefills)
 }
 
 // agentPaneCall is one pane SplitAgentPane was asked to split in.
@@ -230,6 +274,10 @@ type providerClientState struct {
 	bootstrapRequest *Task
 	launchErr        error
 	launchRequest    TaskSessionLaunchSpec
+	// readyHookEvent, when set, is the hook event with which the launch specs
+	// built from a task say the agent shows that it takes input, as Claude's
+	// do, in place of a marker.
+	readyHookEvent string
 	// launchTask is the task the last fresh launch spec was built for.
 	launchTask           *Task
 	reconnectLaunchErr   error
@@ -305,6 +353,9 @@ type providerActivityCall struct {
 }
 
 type workspaceManagerState struct {
+	// setupRan runs as the workspace is set up, before SetupTaskWorkspace
+	// returns, as the repository's setup script would.
+	setupRan                     func()
 	setupErr                     error
 	bootstrapErr                 error
 	setupCalled                  bool
@@ -702,6 +753,25 @@ func configureTmuxSessionMock(client *MockTmuxSessionClient, state *sessionClien
 			return nil
 		},
 	).Maybe()
+	client.EXPECT().PrefillAgentPane(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, pane TmuxPaneRef, input []string, submit bool) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			prefill := agentPanePrefill{pane: pane, input: slices.Clone(input), submit: submit}
+			state.mu.Lock()
+			state.prefills = append(state.prefills, prefill)
+			prefillErr, prefilled := state.prefillErr, state.prefilled
+			state.mu.Unlock()
+			if prefillErr != nil {
+				return prefillErr
+			}
+			if prefilled != nil {
+				prefilled(prefill)
+			}
+			return nil
+		},
+	).Maybe()
 	client.EXPECT().LocateProcessPane(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, task *Task, pid int) (TmuxSnapshot, ProcessPane, error) {
 			state.mu.Lock()
@@ -794,6 +864,9 @@ func configureProviderClientMock(client *MockProviderClient, state *providerClie
 			launch := TaskSessionLaunchSpec{
 				Command:     []string{state.mockCommandName()},
 				ReadyMarker: "›",
+			}
+			if state.readyHookEvent != "" {
+				launch.ReadyMarker, launch.ReadyHookEvent = "", state.readyHookEvent
 			}
 			if task.Prompt != "" {
 				launch.PrefillInput = []string{task.Prompt}
@@ -949,6 +1022,9 @@ func configureWorkspaceManagerMock(
 				state.preparedBranchName = task.BranchName
 			}
 			state.setupCalledBeforeSession = session.startedTask == nil
+			if state.setupRan != nil {
+				state.setupRan()
+			}
 			return state.setupErr
 		},
 	).Maybe()
@@ -979,6 +1055,8 @@ func configureTaskRepositoryMock(repo *MockTaskRepository, state *taskRepository
 				return state.createErr
 			}
 			state.createdTask = cloneTask(task)
+			// A created task is listed.
+			state.listTasks = append(state.listTasks, cloneTask(task))
 			return nil
 		},
 	).Maybe()
@@ -990,6 +1068,7 @@ func configureTaskRepositoryMock(repo *MockTaskRepository, state *taskRepository
 				return state.updateErr
 			}
 			state.updatedTask = cloneTask(task)
+			state.updatedTasks = append(state.updatedTasks, cloneTask(task))
 			// A listed task reads back as updated.
 			for i, listed := range state.listTasks {
 				if listed != nil && task != nil && listed.ID == task.ID {
@@ -1180,6 +1259,9 @@ func configureAgentSessionRepositoryMock(repo *MockTaskRepository, state *taskRe
 		func(_ context.Context, taskID string) (*AgentSession, error) {
 			state.mu.Lock()
 			defer state.mu.Unlock()
+			if state.latestAgentSessionErr != nil {
+				return nil, state.latestAgentSessionErr
+			}
 			var latest *AgentSession
 			for i, existing := range state.agentSessions {
 				if existing.TaskID == taskID && (latest == nil || !existing.StartedAt.Before(latest.StartedAt)) {

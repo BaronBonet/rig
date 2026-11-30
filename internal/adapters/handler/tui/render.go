@@ -543,8 +543,8 @@ func (m model) widestNameArea() int {
 		widest += pullRequests + len(nameGap)
 	}
 	for _, row := range m.rows {
-		// A creation's row adds its step to its name.
-		if row.creating != nil {
+		// The row of a task being created adds its step to its name.
+		if _, creating := row.creationStep(); creating {
 			widest = max(widest, lipgloss.Width(taskRowText(row))+len(nameGap))
 		}
 		for _, session := range agentSubRows(row) {
@@ -559,10 +559,11 @@ func (m model) widestNameArea() int {
 // while it is being created, its step, alone until the task is named.
 func taskRowText(row taskRow) string {
 	name := taskRowName(row.task)
-	if row.creating == nil {
+	step, creating := row.creationStep()
+	if !creating {
 		return name
 	}
-	return strings.TrimSpace(name + "  " + lowerFirst(taskCreateProgressLabel(row.creating.step)))
+	return strings.TrimSpace(name + "  " + lowerFirst(taskCreateProgressLabel(step)))
 }
 
 // taskRowName is the name a task row shows: its display name, or its ID when
@@ -680,7 +681,7 @@ func currentPullRequest(pullRequests []core.PullRequest) int {
 // the failed symbol when its creation failed, and its status symbol
 // otherwise.
 func (m model) taskRowSymbol(row taskRow) (string, lipgloss.Style) {
-	if row.creating != nil {
+	if _, creating := row.creationStep(); creating {
 		return spinnerFrames[m.spinnerFrame%len(spinnerFrames)], mutedStyle
 	}
 	if m.deleting[taskID(row.task)] {
@@ -720,9 +721,8 @@ func (m model) selectedTaskDetailView() string {
 	agentSession := m.selectedAgentSession()
 
 	var lines []string
-	if row.creating != nil {
-		creating := taskCreateProgressLabel(row.creating.step)
-		lines = append(lines, fitDetailLine(mutedStyle.Render(creating), width))
+	if step, creating := row.creationStep(); creating {
+		lines = append(lines, fitDetailLine(mutedStyle.Render(taskCreateProgressLabel(step)), width))
 	} else if task.CreationStatus == core.TaskCreationStatusFailed {
 		failed := "Failed while " + lowerFirst(taskCreateProgressLabel(task.CreationStep))
 		lines = append(lines, fitDetailLine(errorStyle.Render(failed), width))

@@ -52,7 +52,7 @@ func startLineSession(ctx context.Context, opts StartLineSessionOptions, waits l
 	cmd.Dir = opts.Cwd
 	// The process leads its own process group, so shutdown reaches its
 	// children too, such as the binary an npm CLI wrapper starts.
-	startInOwnProcessGroup(cmd)
+	StartInOwnProcessGroup(cmd)
 	// A done context asks the group to terminate, as Close does; WaitDelay
 	// kills the process if it is still running after that.
 	cmd.Cancel = func() error { return terminateProcessGroup(cmd.Process) }

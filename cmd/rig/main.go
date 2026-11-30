@@ -671,6 +671,20 @@ func serveTaskDaemon(
 	}
 
 	adapter := taskdaemon.New(cfg.Daemon)
+	// A creation is unfinished only when no daemon runs it, so they are failed
+	// once this daemon is the only one: a daemon started beside a live one
+	// would fail the creations the live one is running.
+	failUnfinishedCreations := func(ctx context.Context) {
+		for _, creationErr := range service.FailUnfinishedTaskCreations(ctx) {
+			fmt.Fprintln(os.Stderr, creationErr)
+		}
+	}
 
-	return adapter.Serve(ctx, service, providerregistry.NewHookRoutes(service, nil, hookSecret), stop)
+	return adapter.Serve(
+		ctx,
+		service,
+		providerregistry.NewHookRoutes(service, nil, hookSecret),
+		failUnfinishedCreations,
+		stop,
+	)
 }

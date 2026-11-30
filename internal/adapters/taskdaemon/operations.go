@@ -408,9 +408,10 @@ func unexpectedResponseError(command string, resp socketEnvelope) error {
 // Task-create event stream, shared by create_task and retry_task_creation.
 //
 // Wire shape: zero or more task_create_progress envelopes, then exactly one
-// terminal envelope — task_created on success, error (with an optional task
-// payload) on failure. encodeTaskCreateEvent and decodeTaskCreateEvent are
-// the two halves of the contract; change them together.
+// terminal envelope — task_created on success, with the task and the
+// creation's notice, if any, or error (with an optional task payload) on
+// failure. encodeTaskCreateEvent and decodeTaskCreateEvent are the two halves
+// of the contract; change them together.
 // ---------------------------------------------------------------------------
 
 const (
@@ -420,6 +421,13 @@ const (
 	socketEnvelopeTaskCreateProgress = "task_create_progress"
 	socketEnvelopeTaskCreated        = "task_created"
 )
+
+// taskCreatedPayload carries the task of a creation that succeeded, and the
+// notice of one that succeeded with something its caller should know.
+type taskCreatedPayload struct {
+	Task   *core.Task `json:"task"`
+	Notice string     `json:"notice,omitempty"`
+}
 
 // taskCreateErrorPayload carries the optional partially-created task attached
 // to a terminal create error, so the frontend can offer retry.
@@ -436,7 +444,7 @@ func encodeTaskCreateEvent(event core.TaskCreateEvent) (socketEnvelope, error) {
 		}
 		return socketEnvelope{Type: socketEnvelopeError, Error: event.Err.Error(), Payload: payload}, nil
 	case event.Task != nil:
-		payload, err := json.Marshal(event.Task)
+		payload, err := json.Marshal(taskCreatedPayload{Task: event.Task, Notice: event.Notice})
 		if err != nil {
 			return socketEnvelope{}, err
 		}
@@ -461,11 +469,14 @@ func decodeTaskCreateEvent(env socketEnvelope) (core.TaskCreateEvent, error) {
 		}
 		return core.TaskCreateEvent{Progress: &progress}, nil
 	case socketEnvelopeTaskCreated:
-		var task core.Task
-		if err := json.Unmarshal(env.Payload, &task); err != nil {
+		var created taskCreatedPayload
+		if err := json.Unmarshal(env.Payload, &created); err != nil {
 			return core.TaskCreateEvent{}, err
 		}
-		return core.TaskCreateEvent{Task: &task}, nil
+		if created.Task == nil {
+			return core.TaskCreateEvent{}, fmt.Errorf("%s envelope without a task", socketEnvelopeTaskCreated)
+		}
+		return core.TaskCreateEvent{Task: created.Task, Notice: created.Notice}, nil
 	case socketEnvelopeError:
 		if env.Error == "" {
 			return core.TaskCreateEvent{}, fmt.Errorf("task create error envelope without message")
