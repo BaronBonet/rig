@@ -1,14 +1,9 @@
 package claude
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"os"
 	"strconv"
 	"strings"
 
@@ -24,43 +19,7 @@ func (r *repository) ReadSessionTokenUsage(
 	transcriptPath string,
 ) (*core.SessionTokenUsage, error) {
 	var total core.SessionTokenUsage
-	seen := make(map[string]bool)
-	lineNumber := 0
-
-	err := scanTranscriptLines(ctx, transcriptPath, func(line []byte) {
-		lineNumber++
-
-		var entry claudeTranscriptLine
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return
-		}
-		if entry.Type != "assistant" || entry.Message.Usage == nil {
-			return
-		}
-
-		key := strings.TrimSpace(entry.Message.ID)
-		if key == "" {
-			key = strings.TrimSpace(entry.RequestID)
-		}
-		if key == "" {
-			key = "line-" + strconv.Itoa(lineNumber)
-		}
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-
-		usage := entry.Message.Usage
-		total.InputTokens += usage.InputTokens
-		total.OutputTokens += usage.OutputTokens
-		total.CachedInputTokens += usage.CacheReadInputTokens
-		total.CacheCreationInputTokens += usage.CacheCreationInputTokens
-		total.TotalTokens += usage.InputTokens +
-			usage.OutputTokens +
-			usage.CacheReadInputTokens +
-			usage.CacheCreationInputTokens
-	})
-	if err != nil {
+	if err := r.transcripts.read(ctx, transcriptPath, func(f *transcriptFold) { total = f.tokens }); err != nil {
 		return nil, err
 	}
 	if total.IsZero() {
@@ -68,6 +27,41 @@ func (r *repository) ReadSessionTokenUsage(
 	}
 
 	return &total, nil
+}
+
+func (f *transcriptFold) addTokenUsage(line []byte) {
+	var entry claudeTranscriptLine
+	if err := json.Unmarshal(line, &entry); err != nil {
+		return
+	}
+	if entry.Type != "assistant" || entry.Message.Usage == nil {
+		return
+	}
+
+	key := strings.TrimSpace(entry.Message.ID)
+	if key == "" {
+		key = strings.TrimSpace(entry.RequestID)
+	}
+	if key == "" {
+		key = "line-" + strconv.Itoa(f.lines)
+	}
+	if f.seenUsage[key] {
+		return
+	}
+	if f.seenUsage == nil {
+		f.seenUsage = make(map[string]bool)
+	}
+	f.seenUsage[key] = true
+
+	usage := entry.Message.Usage
+	f.tokens.InputTokens += usage.InputTokens
+	f.tokens.OutputTokens += usage.OutputTokens
+	f.tokens.CachedInputTokens += usage.CacheReadInputTokens
+	f.tokens.CacheCreationInputTokens += usage.CacheCreationInputTokens
+	f.tokens.TotalTokens += usage.InputTokens +
+		usage.OutputTokens +
+		usage.CacheReadInputTokens +
+		usage.CacheCreationInputTokens
 }
 
 // compactBoundaryMarker is the subtype of the system entry Claude Code
@@ -110,52 +104,59 @@ func (r *repository) ReadConversationUsage(
 	window := r.contextWindows.lookup(ctx, session.Model)
 
 	usage := core.ConversationUsage{Model: session.Model}
-	err := scanTranscriptLines(ctx, session.TranscriptPath, func(line []byte) {
-		if !bytes.Contains(line, compactBoundaryMarker) && !bytes.Contains(line, assistantEntryMarker) &&
-			!bytes.Contains(line, modelCommandMarker) {
-			return
+	err := r.transcripts.read(ctx, session.TranscriptPath, func(f *transcriptFold) {
+		usage.Compactions = f.compactions
+		if f.contextTokens > 0 {
+			usage.Context = &core.ContextUsage{Tokens: f.contextTokens, Window: window}
 		}
-		var entry claudeConversationUsageLine
-		if err := json.Unmarshal(line, &entry); err != nil || entry.IsSidechain {
-			return
-		}
-
-		switch {
-		case entry.Type == "system" && entry.Subtype == "compact_boundary":
-			usage.Compactions.Total++
-			switch entry.CompactMetadata.Trigger {
-			case "auto":
-				usage.Compactions.Auto++
-			case "manual":
-				usage.Compactions.Manual++
-			}
-			usage.Context = nil
-		case entry.Type == "user" && bytes.Contains(line, modelCommandMarker):
-			usage.Model, usage.ReasoningLevel = session.Model, ""
-		case entry.Type == "assistant" && entry.Message.Usage != nil:
-			// Output tokens are left out, as the status line leaves them. A
-			// synthetic message, such as an API error, reports no usage and
-			// says nothing about the context, nor the model: its model is
-			// "<synthetic>".
-			requestUsage := entry.Message.Usage
-			if tokens := requestUsage.InputTokens +
-				requestUsage.CacheCreationInputTokens +
-				requestUsage.CacheReadInputTokens; tokens > 0 {
-				usage.Context = &core.ContextUsage{Tokens: tokens}
-				if model := strings.TrimSpace(entry.Message.Model); model != "" {
-					usage.Model, usage.ReasoningLevel = model, strings.TrimSpace(entry.Effort)
-				}
-			}
+		if f.model != "" {
+			usage.Model, usage.ReasoningLevel = f.model, f.effort
 		}
 	})
 	if err != nil {
 		return core.ConversationUsage{}, err
 	}
-	if usage.Context != nil {
-		usage.Context.Window = window
-	}
 
 	return usage, nil
+}
+
+func (f *transcriptFold) addConversationUsage(line []byte) {
+	if !bytes.Contains(line, compactBoundaryMarker) && !bytes.Contains(line, assistantEntryMarker) &&
+		!bytes.Contains(line, modelCommandMarker) {
+		return
+	}
+	var entry claudeConversationUsageLine
+	if err := json.Unmarshal(line, &entry); err != nil || entry.IsSidechain {
+		return
+	}
+
+	switch {
+	case entry.Type == "system" && entry.Subtype == "compact_boundary":
+		f.compactions.Total++
+		switch entry.CompactMetadata.Trigger {
+		case "auto":
+			f.compactions.Auto++
+		case "manual":
+			f.compactions.Manual++
+		}
+		f.contextTokens = 0
+	case entry.Type == "user" && bytes.Contains(line, modelCommandMarker):
+		f.model, f.effort = "", ""
+	case entry.Type == "assistant" && entry.Message.Usage != nil:
+		// Output tokens are left out, as the status line leaves them. A
+		// synthetic message, such as an API error, reports no usage and
+		// says nothing about the context, nor the model: its model is
+		// "<synthetic>".
+		requestUsage := entry.Message.Usage
+		if tokens := requestUsage.InputTokens +
+			requestUsage.CacheCreationInputTokens +
+			requestUsage.CacheReadInputTokens; tokens > 0 {
+			f.contextTokens = tokens
+			if model := strings.TrimSpace(entry.Message.Model); model != "" {
+				f.model, f.effort = model, strings.TrimSpace(entry.Effort)
+			}
+		}
+	}
 }
 
 // claudeConversationUsageLine decodes only what ReadConversationUsage needs,
@@ -189,38 +190,4 @@ type claudeUsage struct {
 	OutputTokens             int `json:"output_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-}
-
-// scanTranscriptLines streams a JSONL transcript line by line. Claude
-// transcript lines can far exceed bufio.Scanner's default limit, so this
-// reads unbounded lines. A missing transcript is not an error.
-func scanTranscriptLines(ctx context.Context, path string, fn func(line []byte)) error {
-	path = strings.TrimSpace(path)
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("open transcript %q: %w", path, err)
-	}
-	defer f.Close()
-
-	reader := bufio.NewReader(f)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			fn(line)
-		}
-		if readErr == nil {
-			continue
-		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
-		return readErr
-	}
 }

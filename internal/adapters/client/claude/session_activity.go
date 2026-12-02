@@ -24,25 +24,34 @@ func (r *repository) ReadSessionActivity(
 	}
 
 	var events []core.TaskActivityEvent
-	err := scanTranscriptLines(ctx, session.TranscriptPath, func(line []byte) {
-		var entry claudeActivityLine
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return
+	err := r.transcripts.read(ctx, session.TranscriptPath, func(f *transcriptFold) {
+		for _, event := range f.activity {
+			if event.ObservedAt.After(after) {
+				event.TaskID = taskID
+				events = append(events, event)
+			}
 		}
-		if entry.Timestamp.IsZero() || !entry.Timestamp.After(after) {
-			return
-		}
-		// Meta entries are injected context, and sidechain entries belong to
-		// subagents; neither is conversation activity. A user entry Claude
-		// Code wrote itself is no prompt of the user's, such as a task
-		// notification when background work reports back.
-		if entry.IsMeta || entry.IsSidechain || entry.PromptSource == claudeSystemPromptSource {
-			return
-		}
-
-		events = append(events, claudeTranscriptActivityEvents(taskID, entry)...)
 	})
-	return events, err
+	if err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+func (f *transcriptFold) addActivity(line []byte) {
+	var entry claudeActivityLine
+	if err := json.Unmarshal(line, &entry); err != nil || entry.Timestamp.IsZero() {
+		return
+	}
+	// Meta entries are injected context, and sidechain entries belong to
+	// subagents; neither is conversation activity. A user entry Claude
+	// Code wrote itself is no prompt of the user's, such as a task
+	// notification when background work reports back.
+	if entry.IsMeta || entry.IsSidechain || entry.PromptSource == claudeSystemPromptSource {
+		return
+	}
+
+	f.activity = append(f.activity, claudeTranscriptActivityEvents("", entry)...)
 }
 
 // claudeSystemPromptSource is the promptSource of a user entry that Claude

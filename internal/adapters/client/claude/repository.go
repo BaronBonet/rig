@@ -114,6 +114,7 @@ type repository struct {
 	hookSecret      string
 	// contextWindows caches the context window Claude reports for each model.
 	contextWindows *contextWindowCache
+	transcripts    transcriptIndex
 }
 
 func New(runner subprocess.Runner, cfg Config, hooks HookForwardingConfig) core.ProviderClient {
