@@ -79,6 +79,7 @@ A task that is being created shows the step its creation is at after its name,
 such as `preparing workspace`. Every open Rig shows it, whether the task was
 created there, in another Rig, or with `rig task create`. `enter`, `x` and `R`
 do nothing on its row until the task is ready or its creation has failed.
+While a task is waiting for Claude credit, `x` removes it from the queue.
 
 | Pull requests | Meaning |
 |:-------------:|---------|
@@ -150,6 +151,12 @@ active TUI subscriptions.
 
 The daemon saves each step of a creation on the task as the step starts:
 creating the worktree, preparing the workspace, then starting the session.
+If Claude reports exhausted credit or a usage limit while suggesting a task
+name, Rig saves the task as `waiting` before creating a worktree or session.
+The daemon retries naming at startup and every five minutes. When naming
+succeeds, creation continues with the original prompt and launch choices.
+Waiting tasks survive closing the TUI and restarting the daemon.
+
 While the creation runs, the daemon refuses every other operation on the
 task: reconnecting its session, retrying its creation, and removing it or one
 of its agents. So nothing can start the task's agent before the creation
@@ -451,10 +458,12 @@ They start the daemon when it is not running, print results to stdout and
 progress to stderr, and exit non-zero on failure. With `--json` they print
 JSON, whose field names are only ever added to, never renamed.
 
-`rig task create` creates a task the way the TUI does, waits until it is
-ready, then prints its name, ID, repository, branch, worktree, and tmux
-session. It never attaches your terminal: the task opens in its own tmux
-session and shows up in the TUI.
+`rig task create` creates a task the way the TUI does. When the task is ready,
+the command prints its name, ID, repository, branch, worktree, and tmux
+session. A task waiting for Claude credit returns successfully with its ID
+and `creation_status` of `waiting` in JSON. The daemon finishes creating it
+in the background, including honoring `--submit` if supplied. The command
+never attaches your terminal to the task.
 
 - The prompt is the argument, or stdin when the argument is `-` or absent and
   stdin is not a terminal, so a long prompt can come from a heredoc.

@@ -615,7 +615,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			row := m.selectedRow()
-			if row == nil || row.task == nil {
+			if row == nil || row.task == nil || row.task.CreationStep == core.TaskCreateProgressSuggestingName {
 				return m, nil
 			}
 			// Enter lands on the selected sub-row's agent or, on a task row, on

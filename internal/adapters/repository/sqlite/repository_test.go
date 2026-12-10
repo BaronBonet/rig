@@ -185,6 +185,24 @@ func TestRepositoryTask_RoundTripsTheLaunchChoice(t *testing.T) {
 	require.Equal(t, []*core.Task{chosen, unchosen}, tasks)
 }
 
+func TestRepositoryTask_RoundTripsWaitingCreation(t *testing.T) {
+	repo := newTestRepository(t)
+	task := &core.Task{
+		ID:                 "waiting-1",
+		Prompt:             "fix billing retries",
+		RepoRoot:           "/tmp/repo",
+		RepoName:           "repo",
+		Provider:           core.ProviderClaude,
+		CreationStatus:     core.TaskCreationStatusWaiting,
+		CreationStep:       core.TaskCreateProgressSuggestingName,
+		SubmitQueuedPrompt: true,
+	}
+	require.NoError(t, repo.CreateTask(t.Context(), task))
+	tasks, err := repo.ListTasks(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []*core.Task{task}, tasks)
+}
+
 func TestRepositoryUpdateTask_PersistsCreationFailureMetadata(t *testing.T) {
 	repo := newTestRepository(t)
 	now := time.Now().UTC()
@@ -662,6 +680,7 @@ func TestRepositoryNew_MigratesDatabaseWithSquashedMigrationHistory(t *testing.T
 		dropTaskLaunchChoiceStatements, dropTaskParentStatements, dropAgentSessionsStatements, dropActivityAgentSessionStatements, []string{
 			originalTaskStatusTable,
 			originalTaskResumeMetadataTable,
+			dropSubmitQueuedPrompt,
 			"delete from goose_db_version where version_id > 1",
 			"insert into goose_db_version (version_id, is_applied) values (2, 1), (3, 1), (4, 1), (5, 1)",
 		},
@@ -676,6 +695,8 @@ func TestRepositoryNew_MigratesDatabaseWithSquashedMigrationHistory(t *testing.T
 	require.Empty(t, tableColumnNames(t, reopened.db, "task_status"))
 	require.Contains(t, tableColumnNames(t, reopened.db, "agent_sessions"), "provider_session_id")
 }
+
+const dropSubmitQueuedPrompt = "alter table tasks drop column submit_queued_prompt"
 
 // originalTaskResumeMetadataTable is the task_resume_metadata table as
 // 00001_init.sql created it, before 00011 made its rows agent sessions.
@@ -849,6 +870,7 @@ func TestRepositoryNew_CreatesSchemaForTasksAndTaskState(t *testing.T) {
 		"parent_task_id",
 		"model",
 		"reasoning_level",
+		"submit_queued_prompt",
 	}
 	if !reflect.DeepEqual(names, wantTasks) {
 		t.Fatalf("unexpected tasks columns:\n got: %#v\nwant: %#v", names, wantTasks)
@@ -1342,6 +1364,7 @@ func TestRepositoryNew_AddsAgentSessionsToAnExistingDatabase(t *testing.T) {
 		dropTaskLaunchChoiceStatements, dropTaskParentStatements, dropAgentSessionsStatements, dropActivityAgentSessionStatements, []string{
 			originalTaskStatusTable,
 			originalTaskResumeMetadataTable,
+			dropSubmitQueuedPrompt,
 			"delete from goose_db_version where version_id >= 6",
 		},
 	) {
@@ -1402,6 +1425,7 @@ func TestRepositoryNew_DropsTaskStatusFromAnExistingDatabase(t *testing.T) {
 			originalTaskResumeMetadataTable,
 			"insert into task_status (task_id, provider, phase, raw_event_name, observed_at) " +
 				"values ('task-1', 'claude', 'working', 'PostToolUse', '2026-10-09T10:00:00Z')",
+			dropSubmitQueuedPrompt,
 			"delete from goose_db_version where version_id >= 8",
 		},
 	) {
@@ -1431,6 +1455,7 @@ func TestRepositoryNew_KeepsAgentSessionsOfAnExistingDatabaseAsHookOpened(t *tes
 		"insert into agent_sessions (id, task_id, provider, tmux_socket_path, tmux_server_pid, tmux_pane, " +
 			"pane_trusted, provider_session_id, started_at) values ('agent-1', 'task-1', 'claude', " +
 			"'/private/tmp/tmux-501/default', 4722, '%1', 1, 'claude-sess-1', '2026-10-09T10:00:00Z')",
+		dropSubmitQueuedPrompt,
 		"delete from goose_db_version where version_id >= 10",
 	}) {
 		_, err := repo.db.ExecContext(ctx, statement)
@@ -1677,6 +1702,7 @@ func TestRepositoryNew_MakesEachTasksLastConversationAnAgentSession(t *testing.T
 		"insert into task_resume_metadata (task_id, provider, session_id, observed_at) values " +
 			"('task-1', 'codex', 'codex-sess-1', '2026-10-09T10:05:00.123456789Z'), " +
 			"('task-2', 'claude', 'claude-old', '2026-10-09T09:00:00Z')",
+		dropSubmitQueuedPrompt,
 		"delete from goose_db_version where version_id >= 11",
 	}) {
 		_, err := repo.db.ExecContext(ctx, statement)
@@ -1724,6 +1750,7 @@ func TestRepositoryNew_LeavesOutATaskWhoseIDAnAgentSessionHolds(t *testing.T) {
 		originalTaskResumeMetadataTable,
 		"insert into task_resume_metadata (task_id, provider, session_id, observed_at) values " +
 			"('task-2', 'codex', 'codex-sess-2', '2026-10-09T10:05:00Z')",
+		dropSubmitQueuedPrompt,
 		"delete from goose_db_version where version_id >= 11",
 	}) {
 		_, err := repo.db.ExecContext(ctx, statement)
@@ -1804,6 +1831,7 @@ func TestRepositoryNew_MigratesOnlyResumeMetadataItCanResume(t *testing.T) {
 			"('task-3', 'claude', '  ', '2026-10-09T10:00:00Z'), " +
 			"('task-gone', 'claude', 'claude-sess-gone', '2026-10-09T10:00:00Z')",
 		"pragma foreign_keys = on",
+		dropSubmitQueuedPrompt,
 		"delete from goose_db_version where version_id >= 11",
 	}) {
 		_, err := repo.db.ExecContext(ctx, statement)

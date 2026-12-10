@@ -21,7 +21,7 @@ func (s *service) TaskPullRequests(ctx context.Context, taskID string) (TaskPull
 		return TaskPullRequests{}, err
 	}
 	repoRoot := strings.TrimSpace(task.RepoRoot)
-	if repoRoot == "" || s.pullRequests == nil {
+	if repoRoot == "" || s.pullRequests == nil || task.CreationStep == TaskCreateProgressSuggestingName {
 		return TaskPullRequests{}, nil
 	}
 

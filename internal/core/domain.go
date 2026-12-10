@@ -38,6 +38,8 @@ type Task struct {
 	CreationStatus TaskCreationStatus     `json:"creation_status"`
 	CreationStep   TaskCreateProgressStep `json:"creation_step"`
 	CreationError  string                 `json:"creation_error"`
+	// SubmitQueuedPrompt preserves the initial submission choice while the task waits for a name.
+	SubmitQueuedPrompt bool `json:"submit_queued_prompt,omitempty"`
 	// ParentTaskID is the task this task was created from, its parent task,
 	// or empty when it has none. It is set only at creation, may be in
 	// another repository, and is never changed afterwards, except that
@@ -74,6 +76,7 @@ type TaskCreationStatus string
 
 const (
 	TaskCreationStatusCreating TaskCreationStatus = "creating"
+	TaskCreationStatusWaiting  TaskCreationStatus = "waiting"
 	TaskCreationStatusReady    TaskCreationStatus = "ready"
 	TaskCreationStatusFailed   TaskCreationStatus = "failed"
 )

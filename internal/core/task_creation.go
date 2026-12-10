@@ -30,7 +30,7 @@ type taskCreation struct {
 	repos      *knownRepos
 	launcher   *sessionLauncher
 	operations *taskOperationCoordinator
-	// saveMu serializes saving new tasks; see saveNewTask.
+	// saveMu serializes reserving workspace names, including for queued tasks.
 	saveMu sync.Mutex
 }
 
@@ -194,12 +194,14 @@ func (c *taskCreation) retryFailedSteps(
 	if err != nil {
 		return nil, "", err
 	}
-	if task.CreationStatus != TaskCreationStatusFailed {
+	if task.CreationStatus != TaskCreationStatusFailed && task.CreationStatus != TaskCreationStatusWaiting {
 		return nil, "", fmt.Errorf("task creation is not failed")
 	}
+	if task.CreationStep == TaskCreateProgressSuggestingName && task.WorktreePath == "" {
+		return c.resumePromptTask(ctx, task, reporter)
+	}
 
-	// The choice to submit the prompt belongs to the initial creation alone:
-	// a retry never submits it.
+	// After workspace creation begins, a retry never submits the prompt.
 	steps, ok := taskCreationStepsFrom(c.creationSteps(
 		task,
 		task.RepoRoot,
@@ -226,41 +228,62 @@ func (c *taskCreation) createTaskFromPrompt(
 	reporter TaskCreateProgressReporter,
 ) (*Task, string, error) {
 	reportTaskCreateProgress(reporter, TaskCreateProgressSuggestingName, nil)
-	suggestion, err := suggestTaskName(ctx, providerClient, repoCtx.Root, input.Prompt)
-	if err != nil {
-		return nil, "", err
+	suggestion, suggestErr := suggestTaskName(ctx, providerClient, repoCtx.Root, input.Prompt)
+	waiting := errors.Is(suggestErr, ErrClaudeCreditExhausted)
+	if suggestErr != nil && !waiting {
+		return nil, "", suggestErr
 	}
 
 	task, endCreation, err := c.saveNewTask(ctx, func(existingTasks []*Task) (*Task, error) {
-		taskSlug := uniqueTaskSlug(repoCtx.Root, suggestion.Name, existingTasks)
-		task := newPromptTaskRecord(
-			repoCtx,
-			provider,
-			suggestion.Name,
-			taskSlug,
-			suggestion.BranchType,
-		)
-		task.Prompt = input.Prompt
-		task.Model = input.Model
-		task.ReasoningLevel = input.ReasoningLevel
-		task.ParentTaskID = parentTaskID(input, existingTasks)
+		now := time.Now().UTC()
+		task := &Task{
+			ID:             fmt.Sprintf("%d", now.UnixNano()),
+			RepoRoot:       repoCtx.Root,
+			RepoName:       repoCtx.Name,
+			Provider:       provider,
+			Prompt:         input.Prompt,
+			Model:          input.Model,
+			ReasoningLevel: input.ReasoningLevel,
+			ParentTaskID:   parentTaskID(input, existingTasks),
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if waiting {
+			task.CreationStatus = TaskCreationStatusWaiting
+			task.CreationStep = TaskCreateProgressSuggestingName
+			task.SubmitQueuedPrompt = input.SubmitPrompt
+		} else {
+			assignPromptTaskWorkspace(task, suggestion, existingTasks)
+		}
 		return task, nil
 	})
 	if err != nil {
 		return nil, "", err
 	}
 
-	steps := c.creationSteps(
+	if waiting {
+		endCreation(nil)
+		return task, "", nil
+	}
+	notice, err := c.createPromptWorkspace(ctx, task, reporter, input.SubmitPrompt)
+	endCreation(err)
+	return task, notice, err
+}
+
+func (c *taskCreation) createPromptWorkspace(
+	ctx context.Context,
+	task *Task,
+	reporter TaskCreateProgressReporter,
+	submitPrompt bool,
+) (string, error) {
+	return c.runSteps(ctx, task, reporter, c.creationSteps(
 		task,
-		repoCtx.Root,
+		task.RepoRoot,
 		func(ctx context.Context) error {
 			return c.gitWorktree.CreateTaskWorkspace(ctx, task)
 		},
-		input.SubmitPrompt,
-	)
-	notice, err := c.runSteps(ctx, task, reporter, steps)
-	endCreation(err)
-	return task, notice, err
+		submitPrompt,
+	))
 }
 
 func (c *taskCreation) createTaskFromPullRequest(
@@ -717,30 +740,14 @@ func (c *taskCreation) markReady(ctx context.Context, task *Task) error {
 	return c.tasks.UpdateTask(ctx, task)
 }
 
-func newPromptTaskRecord(
-	repoCtx RepoContext,
-	provider Provider,
-	displayName string,
-	taskSlug string,
-	branchType string,
-) *Task {
-	now := time.Now().UTC()
-	taskID := fmt.Sprintf("%d", now.UnixNano())
-
-	return &Task{
-		ID:             taskID,
-		Slug:           taskSlug,
-		DisplayName:    displayName,
-		RepoRoot:       repoCtx.Root,
-		RepoName:       repoCtx.Name,
-		BranchName:     branchNameForTask(taskSlug, branchType),
-		WorktreePath:   taskWorktreePath(repoCtx, taskSlug),
-		TmuxSession:    taskSessionName(repoCtx, taskSlug),
-		Provider:       provider,
-		CreationStatus: TaskCreationStatusCreating,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+func assignPromptTaskWorkspace(task *Task, suggestion TaskSuggestion, existingTasks []*Task) {
+	repo := RepoContext{Root: task.RepoRoot, Name: task.RepoName}
+	task.Slug = uniqueTaskSlug(repo.Root, suggestion.Name, existingTasks)
+	task.DisplayName = suggestion.Name
+	task.BranchName = branchNameForTask(task.Slug, suggestion.BranchType)
+	task.WorktreePath = taskWorktreePath(repo, task.Slug)
+	task.TmuxSession = taskSessionName(repo, task.Slug)
+	task.CreationStatus = TaskCreationStatusCreating
 }
 
 func newPullRequestTaskRecord(
@@ -789,7 +796,7 @@ func uniqueTaskSlug(repoRoot string, raw string, tasks []*Task) string {
 	base := slugpkg.FromDisplayName(raw)
 	existing := make(map[string]struct{})
 	for _, task := range tasks {
-		if task == nil || task.RepoRoot != repoRoot {
+		if task == nil || task.RepoRoot != repoRoot || task.CreationStep == TaskCreateProgressSuggestingName {
 			continue
 		}
 		slug := strings.TrimSpace(task.Slug)

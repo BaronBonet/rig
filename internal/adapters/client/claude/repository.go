@@ -193,6 +193,9 @@ func (r *repository) suggestTaskName(
 	if suggestion, ok := providerkit.ParseSuggestion(result.Stdout, titleSkipPrefixes); ok {
 		return suggestion, nil
 	}
+	if claudeCreditExhausted(result.Stdout) || claudeCreditExhausted(result.Stderr) {
+		return core.TaskSuggestion{}, core.ErrClaudeCreditExhausted
+	}
 	if err != nil {
 		return core.TaskSuggestion{}, fmt.Errorf("claude print mode failed: %w", err)
 	}
@@ -203,6 +206,25 @@ func (r *repository) suggestTaskName(
 	}
 
 	return core.TaskSuggestion{}, fmt.Errorf("claude did not return a usable task title")
+}
+
+func claudeCreditExhausted(output string) bool {
+	// shortcut: text-mode limit notices have no stable schema, switch to structured errors when Claude exposes them.
+	for line := range strings.SplitSeq(strings.ToLower(output), "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "error: ")
+		line = strings.TrimPrefix(line, "api error: ")
+		for _, prefix := range []string{
+			"credit balance is too low", "credit balance too low", "your credit balance is too low",
+			"rate limit reached",
+			"you've hit your limit", "you've hit your session limit", "you've hit your weekly limit",
+		} {
+			if strings.HasPrefix(line, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EnsureTaskSessionEnvironment installs or repairs the shared forward-to-rig

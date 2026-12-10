@@ -339,6 +339,37 @@ func TestRepositorySuggestTaskName_LooksUpTicketsInAutoModeFromRepo(t *testing.T
 	require.Equal(t, core.TaskSuggestion{Name: "Fix the broken thing", BranchType: "fix", Ticket: "GH #18"}, suggestion)
 }
 
+func TestRepositorySuggestTaskName_ReportsExhaustedClaudeCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result subprocess.Result
+		err    error
+	}{
+		{
+			name:   "subscription limit on stdout",
+			result: subprocess.Result{Stdout: "You've hit your session limit · resets 4pm (Europe/Zurich)\n"},
+		},
+		{
+			name:   "credit balance on stderr",
+			result: subprocess.Result{Stderr: "Error: Credit balance is too low\n"},
+			err:    errors.New("exit status 1"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := subprocess.NewMockRunner(t)
+			runner.EXPECT().Run(
+				mock.Anything, "/repo", "claude", "-p", "--output-format", "text", "--no-session-persistence",
+				"--disallowedTools", "Edit,Write,NotebookEdit", "--permission-mode", "auto", mock.Anything,
+			).Return(tc.result, tc.err).Once()
+			repo, _ := newTestRepository(t, runner)
+
+			_, err := repo.SuggestTaskName(t.Context(), "/repo", "fix billing retries")
+
+			require.ErrorIs(t, err, core.ErrClaudeCreditExhausted)
+		})
+	}
+}
+
 func TestRepositorySuggestTaskName_AcceptsPlainTextTitleOnlyWithoutTools(t *testing.T) {
 	runner := subprocess.NewMockRunner(t)
 	runner.EXPECT().Run(

@@ -3,6 +3,7 @@ package providerkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unicode"
@@ -29,7 +30,7 @@ func SuggestWithTicketLookup(
 	if err == nil {
 		return suggestion, nil
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || errors.Is(err, core.ErrClaudeCreditExhausted) {
 		return core.TaskSuggestion{}, err
 	}
 

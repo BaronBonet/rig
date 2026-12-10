@@ -156,6 +156,47 @@ func pastedOnce(submit bool) []agentPanePrefill {
 	return []agentPanePrefill{{pane: launchPane, input: []string{deliveredPrompt}, submit: submit}}
 }
 
+func TestPromptDelivery_QueuedClaudeTaskKeepsItsOriginalSubmission(t *testing.T) {
+	h := newPromptDeliveryHarness(t)
+	h.claudeRepo.suggestErr = ErrClaudeCreditExhausted
+
+	queued := h.create(true)
+	require.NoError(t, queued.Err)
+	require.NotNil(t, queued.Task)
+	require.Equal(t, TaskCreationStatusWaiting, queued.Task.CreationStatus)
+	require.Empty(t, queued.Task.WorktreePath)
+	require.Nil(t, h.repoClient.createdTask)
+	require.Empty(t, h.sessionClient.panePrefills())
+	require.Empty(t, h.service.FailUnfinishedTaskCreations(t.Context()))
+
+	h.creation.retryQueuedCreations(t.Context(), h.service.reportWarning)
+	waiting, err := taskByID(t.Context(), h.service.tasks, queued.Task.ID)
+	require.NoError(t, err)
+	require.Equal(t, queued.Task, waiting)
+	require.Nil(t, h.repoClient.createdTask)
+
+	h.claudeRepo.suggestErr = nil
+	h.sessionClient.startOpened = func(TmuxPaneRef) {
+		h.reports(queued.Task.ID, ProviderClaude, launchPane, HookEventSessionStart)
+	}
+	h.sessionClient.prefilled = func(agentPanePrefill) {
+		h.reports(queued.Task.ID, ProviderClaude, launchPane, HookEventUserPromptSubmit)
+	}
+	h.creation.retryQueuedCreations(t.Context(), h.service.reportWarning)
+	h.awaitDeliveries()
+
+	ready, err := taskByID(t.Context(), h.service.tasks, queued.Task.ID)
+	require.NoError(t, err)
+	require.Equal(t, TaskCreationStatusReady, ready.CreationStatus)
+	require.Equal(t, deliveredPrompt, ready.Prompt)
+	require.Equal(t, "billing-retry-flow", ready.Slug)
+	require.Equal(t, queued.Task.ID, h.repoClient.createdTask.ID)
+	require.Empty(t, h.warnings)
+
+	h.creation.retryQueuedCreations(t.Context(), h.service.reportWarning)
+	require.Equal(t, pastedOnce(true), h.sessionClient.panePrefills())
+}
+
 // The session starts without the prompt: the tmux client is told that the
 // agent reports when it takes input, so it types nothing. The prompt is
 // pasted, once and into the pane the agent was launched in, when the agent's
