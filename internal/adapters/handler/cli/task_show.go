@@ -189,6 +189,8 @@ func writeTaskDetail(w io.Writer, detail taskDetailView, parent string) error {
 func creationSummary(view taskView) string {
 	step := core.TaskCreateProgressStep(view.CreationStep)
 	switch core.TaskCreationStatus(view.CreationStatus) {
+	case core.TaskCreationStatusWaiting:
+		return "waiting for Claude credit"
 	case core.TaskCreationStatusCreating:
 		if step == "" {
 			return view.CreationStatus

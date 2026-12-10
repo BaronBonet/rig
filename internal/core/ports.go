@@ -117,9 +117,8 @@ type CreateTaskInput struct {
 	TargetRepo string `json:"target_repo"`
 	// SubmitPrompt submits the prompt to the new task's agent once it is
 	// pasted in, so the agent starts on it at once. Without it the prompt
-	// waits there for the user. Only this creation submits it: the choice is
-	// not stored on the task, so retrying a failed creation or Reconnect never
-	// submits.
+	// waits there for the user. The choice is kept while waiting for Claude
+	// credit, then discarded once the task begins creating its workspace.
 	SubmitPrompt bool `json:"submit_prompt"`
 	// LinkToCallingTask makes the task whose worktree contains Cwd, if any,
 	// the new task's parent task, whatever repository the new task is in.
@@ -280,8 +279,8 @@ type TaskDaemon interface {
 // (in-process only, never served over the socket).
 type TaskService interface {
 	// CreateTaskStream creates a new task and streams progress events followed by
-	// exactly one terminal result event (Task or Err). The stream lifetime is
-	// owned by ctx; cancelling it stops the stream.
+	// exactly one terminal result event (Task or Err). A successful task can
+	// be ready or waiting for Claude credit. Cancelling ctx stops the stream.
 	CreateTaskStream(ctx context.Context, input CreateTaskInput) (<-chan TaskCreateEvent, error)
 	// RetryTaskCreationStream resumes a failed task creation from its recorded
 	// failed step and streams the same progress milestones as initial creation,

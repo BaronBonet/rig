@@ -359,11 +359,13 @@ func (s *service) deleteTask(ctx context.Context, taskID string) error {
 		return err
 	}
 
-	if err := s.tmuxSession.DeleteTaskSession(ctx, task); err != nil {
-		return fmt.Errorf("delete task session: %w", err)
-	}
-	if err := s.gitWorktree.RemoveTaskWorkspace(ctx, task); err != nil {
-		return fmt.Errorf("remove task workspace: %w", err)
+	if task.CreationStep != TaskCreateProgressSuggestingName {
+		if err := s.tmuxSession.DeleteTaskSession(ctx, task); err != nil {
+			return fmt.Errorf("delete task session: %w", err)
+		}
+		if err := s.gitWorktree.RemoveTaskWorkspace(ctx, task); err != nil {
+			return fmt.Errorf("remove task workspace: %w", err)
+		}
 	}
 	if err := s.tasks.DeleteTask(ctx, task.ID); err != nil {
 		return fmt.Errorf("delete task record: %w", err)
@@ -393,6 +395,9 @@ func (s *service) reconnectTaskSession(ctx context.Context, taskID string) error
 	task, err := taskByID(ctx, s.tasks, taskID)
 	if err != nil {
 		return err
+	}
+	if task.CreationStep == TaskCreateProgressSuggestingName {
+		return fmt.Errorf("task has no workspace yet")
 	}
 
 	// Reconnect only recreates a missing Session: it never launches agents

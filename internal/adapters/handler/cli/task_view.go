@@ -118,6 +118,9 @@ func writeTaskSummary(w io.Writer, view taskView, parent string) error {
 	if parent != "" {
 		lines = append(lines, labelledLine{"Parent", parent})
 	}
+	if view.CreationStatus == string(core.TaskCreationStatusWaiting) {
+		lines = append(lines, labelledLine{"Creation", creationSummary(view)})
+	}
 	return writeLabelledLines(w, lines)
 }
 

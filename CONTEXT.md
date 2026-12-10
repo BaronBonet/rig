@@ -27,8 +27,8 @@ Use `rig` for the CLI command and Rig for the product or system.
   the chosen provider's Launch default, and a reasoning level can be chosen
   only together with a model. Discarded on cancel; cleared once creation is
   submitted.
-- Creation status: The durable state of task setup: `creating`, `ready`, or
-  `failed`.
+- Creation status: The durable state of task setup: `creating`, `waiting`,
+  `ready`, or `failed`. A waiting task is queued for Claude credit.
 - Creation step: The retryable task setup milestone, such as suggesting a name,
   creating the worktree, preparing the workspace, or starting the session.
 - Ticket reference: The issue or ticket a prompt asks to work on, such as

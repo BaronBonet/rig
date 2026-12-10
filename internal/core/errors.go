@@ -15,5 +15,6 @@ var (
 	// ErrTaskSessionExists reports that a task's tmux session could not be
 	// started because it already exists. Rig never types into a Session it
 	// did not just create, where an agent may be running.
-	ErrTaskSessionExists = errors.New("task session already exists")
+	ErrTaskSessionExists     = errors.New("task session already exists")
+	ErrClaudeCreditExhausted = errors.New("credit or usage limit reached in Claude")
 )

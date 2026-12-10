@@ -28,9 +28,9 @@ func newTaskCreateCommand(deps Dependencies) *cobra.Command {
 	var opts taskCreateOptions
 	cmd := &cobra.Command{
 		Use:   "create [<prompt>]",
-		Short: "Create a task and wait until it is ready",
+		Short: "Create a task and wait until it is ready or queued",
 		Long: "Create a task the way the TUI does, in its own worktree and tmux session, and print it once it " +
-			"is ready. It never attaches your terminal to the task.\n\n" +
+			"is ready or queued waiting for Claude credit. It never attaches your terminal to the task.\n\n" +
 			"The prompt is the argument, or stdin when the argument is - or absent and stdin is not a " +
 			"terminal. It is pasted into the new agent without being sent, unless --submit is given. " +
 			"When the prompt has not reached the agent as asked, a warning on stderr says so and the " +
@@ -158,7 +158,7 @@ func readPrompt(deps Dependencies, args []string) (string, error) {
 }
 
 // awaitCreatedTask reports each creation step to progress as it starts and
-// returns the task once it is ready. A creation that succeeded with a notice,
+// returns the task once it is ready or queued. A creation that succeeded with a notice,
 // such as a prompt that has not reached the agent yet, is reported to progress
 // as a warning: the task exists, so the command still succeeds, and creating
 // it again would duplicate it.

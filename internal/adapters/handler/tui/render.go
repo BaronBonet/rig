@@ -517,12 +517,17 @@ func taskRowLayoutFor(totalWidth int) taskRowLayout {
 // taskListColumns is how wide the task list's name column is, the widest of
 // its rows' link markers and names, and its pull requests column, the widest
 // of their whole pull requests markers.
+const waitingForClaudeCredit = "Waiting for Claude credit"
+
 func (m model) taskListColumns() (names int, pullRequests int) {
 	for _, row := range m.rows {
 		if row.task == nil {
 			continue
 		}
 		name := lipgloss.Width(taskRowName(row.task))
+		if row.task.CreationStatus == core.TaskCreationStatusWaiting {
+			name = lipgloss.Width(taskRowText(row))
+		}
 		if m.parentTask(row.task) != nil {
 			name += linkMarkerWidth
 		}
@@ -559,6 +564,9 @@ func (m model) widestNameArea() int {
 // while it is being created, its step, alone until the task is named.
 func taskRowText(row taskRow) string {
 	name := taskRowName(row.task)
+	if row.task.CreationStatus == core.TaskCreationStatusWaiting {
+		return name + "  " + lowerFirst(waitingForClaudeCredit)
+	}
 	step, creating := row.creationStep()
 	if !creating {
 		return name
@@ -723,6 +731,8 @@ func (m model) selectedTaskDetailView() string {
 	var lines []string
 	if step, creating := row.creationStep(); creating {
 		lines = append(lines, fitDetailLine(mutedStyle.Render(taskCreateProgressLabel(step)), width))
+	} else if task.CreationStatus == core.TaskCreationStatusWaiting {
+		lines = append(lines, fitDetailLine(mutedStyle.Render(waitingForClaudeCredit), width))
 	} else if task.CreationStatus == core.TaskCreationStatusFailed {
 		failed := "Failed while " + lowerFirst(taskCreateProgressLabel(task.CreationStep))
 		lines = append(lines, fitDetailLine(errorStyle.Render(failed), width))

@@ -3,8 +3,8 @@ insert into tasks (
   id, slug, prompt, display_name, repo_root, repo_name, branch_name,
   worktree_path, tmux_session, provider, model, reasoning_level,
   creation_status, creation_step, creation_error, created_at, updated_at,
-  parent_task_id
-) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  parent_task_id, submit_queued_prompt
+) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 
 -- name: DeleteTask :exec
 delete from tasks
@@ -26,6 +26,7 @@ update tasks set
   creation_status = ?,
   creation_step = ?,
   creation_error = ?,
+  submit_queued_prompt = ?,
   created_at = ?,
   updated_at = ?
 where id = ?;
@@ -35,6 +36,6 @@ select
   id, slug, prompt, display_name, repo_root, repo_name, branch_name,
   worktree_path, tmux_session, provider, model, reasoning_level,
   creation_status, creation_step, creation_error, created_at, updated_at,
-  parent_task_id
+  parent_task_id, submit_queued_prompt
 from tasks
 order by created_at asc;
