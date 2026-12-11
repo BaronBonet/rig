@@ -297,8 +297,7 @@ automatically (in `~/.codex/hooks.json`) during provider setup, when its daemon
 starts, and when it starts task sessions. The forwarding hooks post local Codex
 events to Rig's background daemon; other Codex hooks and plugins can remain
 enabled. Codex keeps a trust record for each hook entry, so when a Rig update
-adds or changes a forwarding entry (for example `SubagentStart`, or
-`SessionEnd` and the `clear` start source of `SessionStart`), Codex asks you
+adds or changes a forwarding entry (for example `PreCompact`), Codex asks you
 once to trust it after Rig next rewrites the entries.
 
 Rig starts and resumes Codex with `--no-daemon`, so each task's Codex runs its
@@ -374,6 +373,12 @@ watch tmux keystrokes or infer state from text typed into a task session. If a
 task still shows `needs input` after you submit a prompt, Rig has not yet
 received the next provider hook, such as `UserPromptSubmit`, `PreToolUse`, or
 `PostToolUse`, that marks the agent as working.
+
+Codex's `PreCompact` hook starts the working spinner while Codex compacts its
+context, including when a prompt is queued. While the TUI watches the task,
+Rig reads the transcript to detect when a standalone compaction ends or is
+interrupted. When a queued prompt starts, `UserPromptSubmit` marks that turn
+as working.
 
 A turn end is always your move, even when the turn started background work
 that is still running (subagents, background shells, Monitor watches,

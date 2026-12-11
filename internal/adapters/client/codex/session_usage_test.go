@@ -146,6 +146,42 @@ func TestRepositoryRecoverAgentSessionStatus_ReturnsTheTranscriptsTaskComplete(t
 	}, update)
 }
 
+func TestRepositoryCompactionShowsWorkingUntilTheTurnEnds(t *testing.T) {
+	for _, terminalEvent := range []string{"task_complete", "turn_aborted"} {
+		t.Run(terminalEvent, func(t *testing.T) {
+			repo := &repository{}
+			path := writeCodexRootTranscript(t)
+			appendTranscript(t, path, codexTurnRecord("2026-09-22T10:53:00Z", "task_started")+"\n")
+			hookAt := time.Date(2026, time.September, 22, 10, 53, 1, 0, time.UTC)
+			hook, err := repo.HookEventToTaskStatus(core.HookEventInput{
+				TaskID:     "task-123",
+				Provider:   core.ProviderCodex,
+				EventName:  "PreCompact",
+				OccurredAt: hookAt,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, hook)
+			require.Equal(t, core.TaskStatusPhaseWorking, hook.Phase)
+
+			current := core.AgentSessionStatus{
+				Phase:        hook.Phase,
+				RawEventName: hook.RawEventName,
+				ObservedAt:   hook.ObservedAt,
+			}
+			conversation := codexBackgroundSessions(path)
+			recovered, err := repo.RecoverAgentSessionStatus(t.Context(), current, conversation, codexProcessStartedAt)
+			require.NoError(t, err)
+			require.Nil(t, recovered)
+
+			appendTranscript(t, path, codexTurnRecord("2026-09-22T10:54:00Z", terminalEvent)+"\n")
+			recovered, err = repo.RecoverAgentSessionStatus(t.Context(), current, conversation, codexProcessStartedAt)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			require.Equal(t, core.TaskStatusPhaseWaitingForInput, recovered.Phase)
+		})
+	}
+}
+
 func TestRepositoryRecoverAgentSessionStatus_UsesRootTranscriptWhenSubagentTranscriptIsNewer(t *testing.T) {
 	repo := &repository{}
 	rootPath := writeJSONL(t, []string{

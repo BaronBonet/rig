@@ -300,6 +300,12 @@ func TestRepositoryEnsureTaskSessionEnvironment_InstallsRigHooksIntoCodexHome(t 
 			Timeout: 3,
 		}},
 	}}, cfg.Hooks["SessionEnd"])
+	require.Equal(t, []providerkit.HookRule{{
+		Hooks: []providerkit.HookCommand{{
+			Type:    "command",
+			Command: repo.commandForEvent(scriptPath, "PreCompact"),
+		}},
+	}}, cfg.Hooks["PreCompact"])
 	require.Zero(t, cfg.Hooks["Stop"][0].Hooks[0].Timeout)
 	scriptBytes, err := os.ReadFile(scriptPath)
 	require.NoError(t, err)
