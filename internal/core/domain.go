@@ -584,6 +584,7 @@ const (
 	HookEventUserPromptSubmit  = "UserPromptSubmit"
 	HookEventPreToolUse        = "PreToolUse"
 	HookEventPostToolUse       = "PostToolUse"
+	HookEventPreCompact        = "PreCompact"
 	HookEventStop              = "Stop"
 	HookEventStopFailure       = "StopFailure"
 	HookEventNotification      = "Notification"
