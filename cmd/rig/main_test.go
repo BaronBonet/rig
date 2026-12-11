@@ -479,6 +479,7 @@ func writeExecutable(t *testing.T, dir string, name string) {
 
 func installRigCodexHooksFixture(t *testing.T, home string, collectorURL string) {
 	t.Helper()
+	t.Setenv("CODEX_HOME", "")
 
 	codexHome := filepath.Join(home, ".codex")
 	hooksDir := filepath.Join(codexHome, "hooks")
@@ -497,6 +498,7 @@ func installRigCodexHooksFixture(t *testing.T, home string, collectorURL string)
 		"PreToolUse",
 		"PermissionRequest",
 		"PostToolUse",
+		"PreCompact",
 		"SubagentStart",
 	}
 	for i, eventName := range events {
