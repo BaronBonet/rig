@@ -69,6 +69,21 @@ func (r *repository) BranchWorktree(ctx context.Context, repoRoot string, branch
 	return "", nil
 }
 
+func (r *repository) BranchExists(ctx context.Context, repoRoot string, branchName string) (bool, error) {
+	ref := "refs/heads/" + strings.TrimSpace(branchName)
+	// for-each-ref also lists the branches under ref, so only an exact line counts.
+	result, err := r.runner.Run(ctx, repoRoot, "git", "for-each-ref", "--format=%(refname)", ref)
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(strings.Split(result.Stdout, "\n"), ref), nil
+}
+
+func (r *repository) DeleteBranch(ctx context.Context, repoRoot string, branchName string) error {
+	_, err := r.runner.Run(ctx, repoRoot, "git", "branch", "-D", "--", strings.TrimSpace(branchName))
+	return err
+}
+
 func (r *repository) CreateTaskWorkspace(ctx context.Context, task *core.Task) error {
 	repoCtx, err := r.DetectRepo(ctx, task.RepoRoot)
 	if err != nil {

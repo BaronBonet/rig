@@ -34,6 +34,11 @@ type taskIDRequest struct {
 	TaskID string `json:"task_id"`
 }
 
+type retryTaskCreationRequest struct {
+	TaskID         string                    `json:"task_id"`
+	ExistingBranch core.ExistingBranchAction `json:"existing_branch,omitempty"`
+}
+
 type removeAgentSessionRequest struct {
 	TaskID         string `json:"task_id"`
 	AgentSessionID string `json:"agent_session_id"`

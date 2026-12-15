@@ -284,8 +284,14 @@ type TaskService interface {
 	CreateTaskStream(ctx context.Context, input CreateTaskInput) (<-chan TaskCreateEvent, error)
 	// RetryTaskCreationStream resumes a failed task creation from its recorded
 	// failed step and streams the same progress milestones as initial creation,
-	// followed by exactly one terminal result event.
-	RetryTaskCreationStream(ctx context.Context, taskID string) (<-chan TaskCreateEvent, error)
+	// followed by exactly one terminal result event. existingBranch says what
+	// to do when the task's new branch already exists; empty fails the retry
+	// with ErrBranchExists again.
+	RetryTaskCreationStream(
+		ctx context.Context,
+		taskID string,
+		existingBranch ExistingBranchAction,
+	) (<-chan TaskCreateEvent, error)
 	// ListRepoPullRequests lists pull requests for the repository that contains
 	// cwd and annotates whether each PR branch already has a local Rig
 	// workspace.
@@ -605,6 +611,12 @@ type GitWorktreeClient interface {
 	// BranchWorktree returns the path of the Git worktree, the main checkout
 	// included, that has the branch checked out, or "" when none has.
 	BranchWorktree(ctx context.Context, repoRoot string, branchName string) (string, error)
+	// BranchExists reports whether the repository has a local branch of the
+	// name.
+	BranchExists(ctx context.Context, repoRoot string, branchName string) (bool, error)
+	// DeleteBranch deletes a local branch, merged or not. Git refuses to
+	// delete one a worktree has checked out.
+	DeleteBranch(ctx context.Context, repoRoot string, branchName string) error
 	// CreateTaskWorkspace creates a new Git worktree for a task by creating the
 	// task branch from the repository base branch and checking it out into the
 	// task's worktree path.

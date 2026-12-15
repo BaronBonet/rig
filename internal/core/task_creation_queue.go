@@ -39,7 +39,7 @@ func (c *taskCreation) retryQueuedCreations(ctx context.Context, warn func(error
 		if task == nil || task.CreationStatus != TaskCreationStatusWaiting {
 			continue
 		}
-		_, _, err := c.retryTaskCreation(ctx, task.ID, nil)
+		_, _, err := c.retryTaskCreation(ctx, task.ID, "", nil)
 		if err != nil && ctx.Err() == nil && !errors.Is(err, ErrTaskNotFound) &&
 			!errors.Is(err, ErrTaskOperationInProgress) {
 			warn(fmt.Errorf("create waiting task %s: %w", task.ID, err))

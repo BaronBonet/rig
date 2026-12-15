@@ -123,6 +123,7 @@ func (f *fakeTaskService) CreateTaskStream(
 func (f *fakeTaskService) RetryTaskCreationStream(
 	_ context.Context,
 	taskID string,
+	_ core.ExistingBranchAction,
 ) (<-chan core.TaskCreateEvent, error) {
 	return f.taskCreateResult()
 }
@@ -810,7 +811,7 @@ func TestCreateTaskStreamRoundTrip(t *testing.T) {
 				return client.CreateTaskStream(context.Background(), core.CreateTaskInput{Cwd: "/tmp/repo"})
 			},
 			"retry": func() (<-chan core.TaskCreateEvent, error) {
-				return client.RetryTaskCreationStream(context.Background(), "task-1")
+				return client.RetryTaskCreationStream(context.Background(), "task-1", "")
 			},
 		} {
 			events, err := stream()
@@ -858,7 +859,7 @@ func TestCreateTaskStreamRoundTrip(t *testing.T) {
 		svc.createTask = &core.Task{ID: "task-1"}
 		client := startTestFrontend(t, svc)
 
-		events, err := client.RetryTaskCreationStream(context.Background(), "task-1")
+		events, err := client.RetryTaskCreationStream(context.Background(), "task-1", "")
 		require.NoError(t, err)
 
 		var got []core.TaskCreateEvent

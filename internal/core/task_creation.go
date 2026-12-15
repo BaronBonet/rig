@@ -79,11 +79,12 @@ func (c *taskCreation) CreateTaskStream(
 func (c *taskCreation) RetryTaskCreationStream(
 	ctx context.Context,
 	taskID string,
+	existingBranch ExistingBranchAction,
 ) (<-chan TaskCreateEvent, error) {
 	return c.taskCreateEventStream(
 		ctx,
 		func(ctx context.Context, reporter TaskCreateProgressReporter) (*Task, string, error) {
-			return c.retryTaskCreation(ctx, taskID, reporter)
+			return c.retryTaskCreation(ctx, taskID, existingBranch, reporter)
 		},
 	)
 }
@@ -161,7 +162,7 @@ func (c *taskCreation) RetryTaskCreationWithProgress(
 	taskID string,
 	reporter TaskCreateProgressReporter,
 ) (*Task, error) {
-	task, _, err := c.retryTaskCreation(ctx, taskID, reporter)
+	task, _, err := c.retryTaskCreation(ctx, taskID, "", reporter)
 	return task, err
 }
 
@@ -171,6 +172,7 @@ func (c *taskCreation) RetryTaskCreationWithProgress(
 func (c *taskCreation) retryTaskCreation(
 	ctx context.Context,
 	taskID string,
+	existingBranch ExistingBranchAction,
 	reporter TaskCreateProgressReporter,
 ) (*Task, string, error) {
 	var (
@@ -179,7 +181,7 @@ func (c *taskCreation) retryTaskCreation(
 	)
 	err := c.operations.Run(ctx, taskID, taskOperationRetryCreation, false, func(ctx context.Context) error {
 		var runErr error
-		task, notice, runErr = c.retryFailedSteps(ctx, taskID, reporter)
+		task, notice, runErr = c.retryFailedSteps(ctx, taskID, existingBranch, reporter)
 		return runErr
 	})
 	return task, notice, err
@@ -188,6 +190,7 @@ func (c *taskCreation) retryTaskCreation(
 func (c *taskCreation) retryFailedSteps(
 	ctx context.Context,
 	taskID string,
+	existingBranch ExistingBranchAction,
 	reporter TaskCreateProgressReporter,
 ) (*Task, string, error) {
 	task, err := taskByID(ctx, c.tasks, taskID)
@@ -206,7 +209,7 @@ func (c *taskCreation) retryFailedSteps(
 		task,
 		task.RepoRoot,
 		func(ctx context.Context) error {
-			return c.gitWorktree.CreateTaskWorkspace(ctx, task)
+			return c.createPromptWorktree(ctx, task, existingBranch)
 		},
 		false,
 	), task.CreationStep)
@@ -280,10 +283,71 @@ func (c *taskCreation) createPromptWorkspace(
 		task,
 		task.RepoRoot,
 		func(ctx context.Context) error {
-			return c.gitWorktree.CreateTaskWorkspace(ctx, task)
+			return c.createPromptWorktree(ctx, task, "")
 		},
 		submitPrompt,
 	))
+}
+
+// createPromptWorktree creates the task's worktree on a new branch. A branch
+// of the task's name may exist already, as one a removed task left: then
+// existingBranch says whether to delete it or to move the task to a free
+// name, and with neither the creation fails with ErrBranchExists.
+func (c *taskCreation) createPromptWorktree(
+	ctx context.Context,
+	task *Task,
+	existingBranch ExistingBranchAction,
+) error {
+	exists, err := c.gitWorktree.BranchExists(ctx, task.RepoRoot, task.BranchName)
+	if err != nil {
+		return err
+	}
+	if exists {
+		switch existingBranch {
+		case ExistingBranchDelete:
+			err = c.gitWorktree.DeleteBranch(ctx, task.RepoRoot, task.BranchName)
+		case ExistingBranchRename:
+			err = c.renameToFreeBranch(ctx, task)
+		default:
+			err = fmt.Errorf("%w: %s", ErrBranchExists, task.BranchName)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return c.gitWorktree.CreateTaskWorkspace(ctx, task)
+}
+
+// renameToFreeBranch moves the task to the first name after its own, -2, -3
+// and on, that no task in its repository has and whose branch does not
+// exist, and saves it. Its display name stays.
+func (c *taskCreation) renameToFreeBranch(ctx context.Context, task *Task) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
+	tasks, err := c.tasks.ListTasks(ctx)
+	if err != nil {
+		return err
+	}
+	taken := taskSlugs(task.RepoRoot, tasks)
+	base := slugpkg.FromDisplayName(task.DisplayName)
+	for {
+		slug := slugpkg.EnsureUnique(base, taken)
+		branch := strings.TrimSuffix(task.BranchName, task.Slug) + slug
+		exists, err := c.gitWorktree.BranchExists(ctx, task.RepoRoot, branch)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			repo := RepoContext{Root: task.RepoRoot, Name: task.RepoName}
+			task.Slug, task.BranchName = slug, branch
+			task.WorktreePath = taskWorktreePath(repo, slug)
+			task.TmuxSession = taskSessionName(repo, slug)
+			task.UpdatedAt = time.Now().UTC()
+			return c.tasks.UpdateTask(ctx, task)
+		}
+		taken[slug] = struct{}{}
+	}
 }
 
 func (c *taskCreation) createTaskFromPullRequest(
@@ -793,7 +857,12 @@ func taskRuntimeStem(repoCtx RepoContext, taskSlug string) string {
 }
 
 func uniqueTaskSlug(repoRoot string, raw string, tasks []*Task) string {
-	base := slugpkg.FromDisplayName(raw)
+	return slugpkg.EnsureUnique(slugpkg.FromDisplayName(raw), taskSlugs(repoRoot, tasks))
+}
+
+// taskSlugs returns the slugs the named tasks in the repository at repoRoot
+// hold.
+func taskSlugs(repoRoot string, tasks []*Task) map[string]struct{} {
 	existing := make(map[string]struct{})
 	for _, task := range tasks {
 		if task == nil || task.RepoRoot != repoRoot || task.CreationStep == TaskCreateProgressSuggestingName {
@@ -805,7 +874,7 @@ func uniqueTaskSlug(repoRoot string, raw string, tasks []*Task) string {
 		}
 		existing[slug] = struct{}{}
 	}
-	return slugpkg.EnsureUnique(base, existing)
+	return existing
 }
 
 func existingTaskForBranch(tasks []*Task, repoRoot string, branchName string) *Task {

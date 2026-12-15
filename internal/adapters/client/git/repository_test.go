@@ -868,3 +868,22 @@ func TestRepositoryCheckoutDefaultBranch_ChecksOutMainWithoutOriginHead(t *testi
 
 	require.NoError(t, New(runner).CheckoutDefaultBranch(context.Background(), "/tmp/repo"))
 }
+
+func TestRepositoryBranchExists_MatchesOnlyTheWholeName(t *testing.T) {
+	runner := subprocess.NewMockRunner(t)
+	runner.EXPECT().
+		Run(mock.Anything, "/tmp/repo", "git", "for-each-ref", "--format=%(refname)", "refs/heads/fix/a").
+		Return(subprocess.Result{Stdout: "refs/heads/fix/a/b\n"}, nil).
+		Once()
+	runner.EXPECT().
+		Run(mock.Anything, "/tmp/repo", "git", "for-each-ref", "--format=%(refname)", "refs/heads/fix/b").
+		Return(subprocess.Result{Stdout: "refs/heads/fix/b\n"}, nil).
+		Once()
+
+	exists, err := New(runner).BranchExists(context.Background(), "/tmp/repo", "fix/a")
+	require.NoError(t, err)
+	require.False(t, exists)
+	exists, err = New(runner).BranchExists(context.Background(), "/tmp/repo", "fix/b")
+	require.NoError(t, err)
+	require.True(t, exists)
+}

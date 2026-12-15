@@ -461,7 +461,7 @@ func TestPromptDelivery_ARetryPastesThePromptWithoutSubmittingIt(t *testing.T) {
 		h.reports(failed.ID, ProviderClaude, launchPane, HookEventSessionStart)
 	}
 
-	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID)
+	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID, "")
 	require.NoError(t, err)
 	var terminal TaskCreateEvent
 	for event := range events {
@@ -482,7 +482,7 @@ func TestPromptDelivery_ARetrysNoticeReachesItsCaller(t *testing.T) {
 	failed.Provider = ProviderClaude
 	h.taskRepo.listTasks = []*Task{failed}
 
-	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID)
+	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID, "")
 	require.NoError(t, err)
 	var terminal TaskCreateEvent
 	for event := range events {
@@ -509,7 +509,7 @@ func TestPromptDelivery_ARetryThatKeepsARunningSessionDeliversNothing(t *testing
 	h.taskRepo.listTasks = []*Task{failed}
 	h.sessionClient.startErr = fmt.Errorf("%w: %s", ErrTaskSessionExists, failed.TmuxSession)
 
-	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID)
+	events, err := h.service.RetryTaskCreationStream(t.Context(), failed.ID, "")
 	require.NoError(t, err)
 	var terminal TaskCreateEvent
 	for event := range events {

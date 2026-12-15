@@ -81,6 +81,28 @@ const (
 	TaskCreationStatusFailed   TaskCreationStatus = "failed"
 )
 
+// ExistingBranchAction is what retrying a task's creation does when the
+// task's new branch already exists.
+type ExistingBranchAction string
+
+const (
+	// ExistingBranchDelete deletes the branch, and its commits with it, and
+	// creates it anew.
+	ExistingBranchDelete ExistingBranchAction = "delete"
+	// ExistingBranchRename gives the task the next free name, -2, -3 and on,
+	// for its branch, worktree and session.
+	ExistingBranchRename ExistingBranchAction = "rename"
+)
+
+// CreationFailedOnExistingBranch reports whether the task's creation failed
+// because its branch already exists. Only the creation error says so: the
+// task saves it, and the daemon socket carries it, as text.
+func (t *Task) CreationFailedOnExistingBranch() bool {
+	return t != nil && t.CreationStatus == TaskCreationStatusFailed &&
+		t.CreationStep == TaskCreateProgressCreatingWorktree &&
+		strings.Contains(t.CreationError, ErrBranchExists.Error())
+}
+
 type RepoContext struct {
 	// Root is the canonical absolute path to the repository root on disk.
 	Root       string `json:"root"`

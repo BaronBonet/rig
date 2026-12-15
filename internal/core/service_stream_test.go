@@ -90,7 +90,7 @@ func TestTaskServiceRetryTaskCreationStream_ResumesAndStreamsTerminalTask(t *tes
 		CreationError:  "setup workspace: setup script failed",
 	}}
 
-	retryEvents, err := svc.service.RetryTaskCreationStream(t.Context(), "task-1")
+	retryEvents, err := svc.service.RetryTaskCreationStream(t.Context(), "task-1", "")
 	require.NoError(t, err)
 
 	var got []TaskCreateEvent

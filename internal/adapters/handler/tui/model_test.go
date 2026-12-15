@@ -2463,7 +2463,7 @@ func TestModel_CreatingRowIgnoresEnterCleanupAndRetry(t *testing.T) {
 	}}
 	m := newLoadedModel(frontend)
 	m.addCreationRow("/tmp/repo", core.Task{})
-	m.retrySelectedTaskCreation()
+	m.retryTaskCreation(frontend.listTasks[0], "")
 
 	for name, model := range map[string]model{
 		"new task row":       m,
@@ -2983,6 +2983,7 @@ type frontendHarness struct {
 	createTaskStreamErr         error
 	createTaskStreamCalls       int
 	retryTaskID                 string
+	retryExistingBranch         core.ExistingBranchAction
 	retryTaskEvents             []core.TaskCreateEvent
 	retryTaskStreamErr          error
 	retryTaskStreamCalls        int
@@ -3170,10 +3171,11 @@ func newFrontendHarness() *frontendHarness {
 			return events, nil
 		},
 	).Maybe()
-	frontend.mock.EXPECT().RetryTaskCreationStream(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, taskID string) (<-chan core.TaskCreateEvent, error) {
+	frontend.mock.EXPECT().RetryTaskCreationStream(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, taskID string, existingBranch core.ExistingBranchAction) (<-chan core.TaskCreateEvent, error) {
 			frontend.retryTaskStreamCalls++
 			frontend.retryTaskID = taskID
+			frontend.retryExistingBranch = existingBranch
 			if frontend.retryTaskStreamErr != nil {
 				return nil, frontend.retryTaskStreamErr
 			}
@@ -3184,7 +3186,8 @@ func newFrontendHarness() *frontendHarness {
 			close(events)
 			return events, nil
 		},
-	).Maybe()
+	).
+		Maybe()
 	frontend.mock.EXPECT().DeleteTask(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, taskID string) error {
 			frontend.deleteTaskIDs = append(frontend.deleteTaskIDs, taskID)
@@ -3299,4 +3302,52 @@ func TestModel_KeyMOpensTheSelectedTasksRepoSession(t *testing.T) {
 	msg, ok := runCmd(t, cmd).(taskOpenedMsg)
 	require.True(t, ok)
 	require.NoError(t, msg.err)
+}
+
+// A creation that finds its branch already there asks whether to delete it
+// or take a new name, at once and again on R, and the retry carries the
+// answer.
+func TestModel_ExistingBranchAsksDeleteOrNewName(t *testing.T) {
+	frontend := newFrontendHarness()
+	failedTask := &core.Task{
+		ID:             "task-1",
+		DisplayName:    "diagnose livesync errors",
+		RepoName:       "repo-a",
+		BranchName:     "fix/diagnose-livesync-errors",
+		Provider:       core.ProviderCodex,
+		CreationStatus: core.TaskCreationStatusFailed,
+		CreationStep:   core.TaskCreateProgressCreatingWorktree,
+		CreationError:  "create worktree: branch already exists: fix/diagnose-livesync-errors",
+	}
+	frontend.createTaskEvents = []core.TaskCreateEvent{{Err: errors.New(failedTask.CreationError), Task: failedTask}}
+
+	m := newLoadedModel(frontend)
+	m.mode = modePromptInput
+	m.draft.prompt = "diagnose livesync errors"
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	next, _ = asModel(t, next).Update(requireMsgType[taskCreateEventMsg](t, runBatchCmd(t, cmd)))
+
+	asked := asModel(t, next)
+	require.Equal(t, modeExistingBranch, asked.mode)
+	require.NoError(t, asked.err)
+	view := stripANSI(asked.View().Content)
+	require.Contains(t, view, "Branch fix/diagnose-livesync-errors already exists.")
+	require.Contains(t, view, "d delete it")
+	require.Contains(t, view, "n new name")
+
+	next, _ = asked.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	browsing := asModel(t, next)
+	require.Equal(t, modeBrowse, browsing.mode)
+	require.Zero(t, frontend.retryTaskStreamCalls)
+
+	next, _ = browsing.Update(tea.KeyPressMsg{Text: "R"})
+	require.Equal(t, modeExistingBranch, asModel(t, next).mode)
+
+	next, retryCmd := asModel(t, next).Update(tea.KeyPressMsg{Text: "n"})
+	retrying := asModel(t, next)
+	require.Equal(t, modeBrowse, retrying.mode)
+	require.NotNil(t, retrying.selectedRow().creating)
+	dataMsgs(t, retryCmd)
+	require.Equal(t, "task-1", frontend.retryTaskID)
+	require.Equal(t, core.ExistingBranchRename, frontend.retryExistingBranch)
 }
