@@ -38,7 +38,7 @@ func backTarget(mode modelMode, hasSetup bool, setupOnly bool) backDest {
 	case modePRPicker, modeRepoPicker:
 		// Back to the prompt: these modes edit the same task draft.
 		return backDest{to: modePromptInput}
-	case modeCleanupConfirm:
+	case modeCleanupConfirm, modeExistingBranch:
 		return backDest{to: modeBrowse}
 	case modeProviderSetup:
 		// Provider setup is mandatory: without a valid setup the only way out
@@ -76,7 +76,7 @@ func familyOf(mode modelMode) modeFamily {
 		return familyDraft
 	case modeProviderSetup, modeRepoDirsSetup:
 		return familySetup
-	default: // browse and cleanup confirm own no mode state
+	default: // browse and the confirmations own no mode state
 		return familyBrowse
 	}
 }
@@ -121,6 +121,9 @@ func (m model) handleBack() (tea.Model, tea.Cmd) {
 	switch from {
 	case modeCleanupConfirm:
 		m.cleanup = cleanupTarget{}
+		return m, nil
+	case modeExistingBranch:
+		m.existingBranch = nil
 		return m, nil
 	case modePRPicker, modeRepoPicker:
 		// Same family: the draft survives, minus the picker's validation error.

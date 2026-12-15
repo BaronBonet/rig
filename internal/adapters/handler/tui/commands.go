@@ -138,9 +138,15 @@ func createTaskStreamCmd(
 	}
 }
 
-func retryTaskCreationStreamCmd(ctx context.Context, frontend core.TaskFrontend, creation int, taskID string) tea.Cmd {
+func retryTaskCreationStreamCmd(
+	ctx context.Context,
+	frontend core.TaskFrontend,
+	creation int,
+	taskID string,
+	existingBranch core.ExistingBranchAction,
+) tea.Cmd {
 	return func() tea.Msg {
-		events, err := frontend.RetryTaskCreationStream(ctx, taskID)
+		events, err := frontend.RetryTaskCreationStream(ctx, taskID, existingBranch)
 		if err != nil {
 			return taskCreateStreamStartFailedMsg{creation: creation, err: err}
 		}

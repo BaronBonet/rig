@@ -1313,6 +1313,26 @@ func (m model) confirmationView() string {
 	return builder.String()
 }
 
+// existingBranchView asks what to do with the branch a task's creation found
+// already there: delete it, commits and all, or give the task a new name.
+func (m model) existingBranchView() string {
+	var builder strings.Builder
+	builder.WriteString(m.screenHeader(errorStyle.Render("branch exists")))
+
+	if task := m.existingBranch; task != nil {
+		builder.WriteString(primaryStyle.Render(emptyFallback(task.DisplayName, task.ID)) + "\n\n")
+		builder.WriteString(dimStyle.Render("Branch "+terminalSafeText(task.BranchName)+" already exists.") + "\n")
+	}
+	builder.WriteString(dimStyle.Render("Deleting it deletes its commits too.") + "\n\n")
+	builder.WriteString(footerKeybinds(
+		[2]string{"d", "delete it"},
+		[2]string{"n", "new name"},
+		[2]string{"esc", "cancel"},
+	))
+
+	return builder.String()
+}
+
 // removeAgentConfirmationView asks before removing one agent from its task: it
 // names the task and the agent as its sub-row does, and says what goes and
 // what stays.

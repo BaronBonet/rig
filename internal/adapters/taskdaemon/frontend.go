@@ -166,8 +166,9 @@ func (f *frontend) CreateTaskStream(
 func (f *frontend) RetryTaskCreationStream(
 	ctx context.Context,
 	taskID string,
+	existingBranch core.ExistingBranchAction,
 ) (<-chan core.TaskCreateEvent, error) {
-	payload, err := json.Marshal(taskIDRequest{TaskID: taskID})
+	payload, err := json.Marshal(retryTaskCreationRequest{TaskID: taskID, ExistingBranch: existingBranch})
 	if err != nil {
 		return nil, fmt.Errorf("%s: encode request: %w", socketCommandRetryTaskCreation, err)
 	}

@@ -178,7 +178,7 @@ func (s *unixSocketServer) handleCreateTask(ctx context.Context, encoder *json.E
 }
 
 func (s *unixSocketServer) handleRetryTaskCreation(ctx context.Context, encoder *json.Encoder, req socketRequest) {
-	var request taskIDRequest
+	var request retryTaskCreationRequest
 	if len(req.Payload) > 0 {
 		if err := json.Unmarshal(req.Payload, &request); err != nil {
 			decodeErr := fmt.Errorf("%s: decode request: %w", socketCommandRetryTaskCreation, err)
@@ -192,7 +192,7 @@ func (s *unixSocketServer) handleRetryTaskCreation(ctx context.Context, encoder 
 		return
 	}
 
-	events, err := s.service.RetryTaskCreationStream(ctx, taskID)
+	events, err := s.service.RetryTaskCreationStream(ctx, taskID, request.ExistingBranch)
 	if err != nil {
 		_ = writeSocketEnvelope(encoder, errorEnvelope(err))
 		return

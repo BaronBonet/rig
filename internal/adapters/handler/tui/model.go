@@ -64,6 +64,9 @@ const (
 	// modeRepoPicker picks the repository the draft creates its task in.
 	modeRepoPicker
 	modeCleanupConfirm
+	// modeExistingBranch asks what to do with the branch a failed creation
+	// found already there.
+	modeExistingBranch
 	modeProviderSetup
 	// modeRepoDirsSetup is the optional setup step after provider setup.
 	modeRepoDirsSetup
@@ -135,6 +138,9 @@ type model struct {
 	// cleanup is what the cleanup confirmation acts on, fixed when it opens
 	// so that a status update or reload since cannot change it.
 	cleanup cleanupTarget
+	// existingBranch is the task the existing branch question is about,
+	// fixed when it opens, as cleanup is.
+	existingBranch *core.Task
 	// deleting and removingAgents are the tasks, and the agent sessions, a
 	// confirmed cleanup is removing in the background. Their rows show it and
 	// take no action until the removal replies.
@@ -529,6 +535,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == modeCleanupConfirm {
 			return m.updateCleanupConfirm(msg)
 		}
+		if m.mode == modeExistingBranch {
+			return m.updateExistingBranch(msg)
+		}
 		if m.mode == modeProviderSetup {
 			return m.updateProviderSetup(msg)
 		}
@@ -558,10 +567,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.loading = true
 			return m, loadTasksCmd(m.statusContext, m.frontend)
 		case "R":
-			if m.selectedBusy() || m.opening {
+			row := m.selectedRow()
+			if row == nil || row.task == nil || m.selectedBusy() || m.opening {
 				return m, nil
 			}
-			return m.retrySelectedTaskCreation()
+			if row.task.CreationFailedOnExistingBranch() {
+				return m.askExistingBranch(row.task), nil
+			}
+			return m.retryTaskCreation(row.task, "")
 		case "g", "home":
 			m.selected = 0
 			m.selectedAgent = ""
@@ -917,6 +930,8 @@ func (m model) View() tea.View {
 		body = m.repoPickerView()
 	case modeCleanupConfirm:
 		body = m.confirmationView()
+	case modeExistingBranch:
+		body = m.existingBranchView()
 	case modeProviderSetup:
 		body = m.providerSetupView()
 	case modeRepoDirsSetup:
@@ -1013,11 +1028,13 @@ func (m model) submitPrompt() (model, tea.Cmd) {
 	)
 }
 
-// retrySelectedTaskCreation retries the selected task's failed creation in
-// the background, on its row, as a new creation does.
-func (m model) retrySelectedTaskCreation() (model, tea.Cmd) {
-	row := m.selectedRow()
-	if row == nil || row.task == nil || row.task.CreationStatus != core.TaskCreationStatusFailed {
+// retryTaskCreation retries a task's failed creation in the background, on
+// its row, as a new creation does. existingBranch says what to do with a
+// branch of the task's name that already exists.
+func (m model) retryTaskCreation(task *core.Task, existingBranch core.ExistingBranchAction) (model, tea.Cmd) {
+	row := m.taskRowByID(taskID(task))
+	if row == nil || row.task == nil || row.task.CreationStatus != core.TaskCreationStatusFailed ||
+		row.creating != nil {
 		return m, nil
 	}
 
@@ -1027,7 +1044,7 @@ func (m model) retrySelectedTaskCreation() (model, tea.Cmd) {
 	spinnerCmd := m.startSpinner()
 
 	return m, tea.Batch(
-		retryTaskCreationStreamCmd(m.statusContext, m.frontend, m.creationSeq, row.task.ID),
+		retryTaskCreationStreamCmd(m.statusContext, m.frontend, m.creationSeq, row.task.ID, existingBranch),
 		spinnerCmd,
 	)
 }
@@ -1259,6 +1276,34 @@ func (m *model) ensurePromptInputInitialized() {
 		return
 	}
 	m.draft.input = newPromptInput()
+}
+
+// askExistingBranch opens the question of what to do with the branch the
+// task's creation found already there.
+func (m model) askExistingBranch(task *core.Task) model {
+	if m.transition(modeExistingBranch) {
+		m.existingBranch = task
+	}
+	return m
+}
+
+func (m model) updateExistingBranch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	var action core.ExistingBranchAction
+	switch msg.String() {
+	case "q", "esc":
+		return m.handleBack()
+	case "d":
+		action = core.ExistingBranchDelete
+	case "n":
+		action = core.ExistingBranchRename
+	default:
+		return m, nil
+	}
+	task := m.existingBranch
+	m.existingBranch = nil
+	m.transition(modeBrowse)
+	m.err = nil
+	return m.retryTaskCreation(task, action)
 }
 
 func (m model) updateCleanupConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1541,7 +1586,12 @@ func (m model) finishCreation(id int, task *core.Task, err error) (tea.Model, te
 	if index < 0 {
 		return m, nil
 	}
-	if err != nil {
+	switch {
+	case err != nil && task.CreationFailedOnExistingBranch() && m.mode == modeBrowse:
+		// Asked at once, unless the user is busy in another screen: then R on
+		// the row asks.
+		m = m.askExistingBranch(task)
+	case err != nil:
 		m.err = err
 	}
 	// A reply without a task, as from a refused retry or a dropped stream,

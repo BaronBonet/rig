@@ -17,4 +17,7 @@ var (
 	// did not just create, where an agent may be running.
 	ErrTaskSessionExists     = errors.New("task session already exists")
 	ErrClaudeCreditExhausted = errors.New("credit or usage limit reached in Claude")
+	// ErrBranchExists reports that a new task's branch could not be created
+	// because a branch of its name exists, such as one a removed task left.
+	ErrBranchExists = errors.New("branch already exists")
 )

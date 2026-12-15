@@ -129,13 +129,17 @@ func (s *taskRepositoryState) creationSaves() []creationSave {
 }
 
 type repoClientState struct {
-	healthErr       error
-	detectRepoErr   error
-	branchInUseErr  error
-	createErr       error
-	removeErr       error
-	repoContext     RepoContext
-	branchWorktree  map[string]string
+	healthErr      error
+	detectRepoErr  error
+	branchInUseErr error
+	createErr      error
+	removeErr      error
+	repoContext    RepoContext
+	branchWorktree map[string]string
+	// branches are the local branches BranchExists finds; DeleteBranch
+	// deletes from it.
+	branches        map[string]bool
+	deletedBranches []string
 	createdTask     *Task
 	removedTask     *Task
 	createdPRNumber int
@@ -517,6 +521,18 @@ func configureGitWorktreeMock(client *MockGitWorktreeClient, state *repoClientSt
 				return "", state.branchInUseErr
 			}
 			return state.branchWorktree[branchName], nil
+		},
+	).Maybe()
+	client.EXPECT().BranchExists(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ string, branchName string) (bool, error) {
+			return state.branches[branchName], nil
+		},
+	).Maybe()
+	client.EXPECT().DeleteBranch(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ string, branchName string) error {
+			delete(state.branches, branchName)
+			state.deletedBranches = append(state.deletedBranches, branchName)
+			return nil
 		},
 	).Maybe()
 	client.EXPECT().CreateTaskWorkspace(mock.Anything, mock.Anything).RunAndReturn(

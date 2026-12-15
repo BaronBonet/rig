@@ -43,7 +43,7 @@ directory, which for a task session is the task's worktree.
 | `enter` | Jump to the agent that most needs you, or to the selected agent |
 | `m` | Jump to the tmux session of the task's main repository |
 | `c` | Copy the task's prompt to the clipboard (needs OSC 52; in tmux, `set-clipboard on`) |
-| `R` | Retry a failed task creation |
+| `R` | Retry a failed task creation (when its branch already exists, choose to delete it or to take a new name) |
 | `x` | Remove the task's tmux session and worktree (its branch stays), or on an agent, close only that agent |
 | `q` | Quit |
 
@@ -156,6 +156,13 @@ name, Rig saves the task as `waiting` before creating a worktree or session.
 The daemon retries naming at startup and every five minutes. When naming
 succeeds, creation continues with the original prompt and launch choices.
 Waiting tasks survive closing the TUI and restarting the daemon.
+
+A new task's branch may already exist, as one a removed task left does. Its
+creation then fails at creating the worktree, and the TUI asks at once, or on
+`R` when you were in another screen, what to do: `d` deletes the branch, and
+its commits with it, and retries; `n` retries under the next free name, `-2`,
+`-3` and on, for the branch, worktree and session, keeping the task's display
+name. Git refuses to delete a branch a worktree has checked out.
 
 While the creation runs, the daemon refuses every other operation on the
 task: reconnecting its session, retrying its creation, and removing it or one

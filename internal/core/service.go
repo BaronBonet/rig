@@ -259,8 +259,9 @@ func (s *service) CreateTaskStream(
 func (s *service) RetryTaskCreationStream(
 	ctx context.Context,
 	taskID string,
+	existingBranch ExistingBranchAction,
 ) (<-chan TaskCreateEvent, error) {
-	return s.creation.RetryTaskCreationStream(ctx, taskID)
+	return s.creation.RetryTaskCreationStream(ctx, taskID, existingBranch)
 }
 
 func (s *service) ListTasks(ctx context.Context) ([]*Task, error) {
