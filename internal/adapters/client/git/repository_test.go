@@ -172,6 +172,10 @@ func TestRepositoryRemoveTaskWorkspace_RemovesWorktreePath(t *testing.T) {
 	runner := subprocess.NewMockRunner(t)
 	worktreePath := filepath.Join(t.TempDir(), "repo-auth-rewrite")
 	require.NoError(t, os.Mkdir(worktreePath, 0o755))
+	require.NoError(
+		t,
+		os.WriteFile(filepath.Join(worktreePath, ".git"), []byte("gitdir: /tmp/repo/.git/worktrees/x"), 0o600),
+	)
 	runner.EXPECT().
 		Run(mock.Anything, "/tmp/repo", "git", "worktree", "remove", "--force", worktreePath).
 		Return(subprocess.Result{}, nil).
@@ -197,6 +201,24 @@ func TestRepositoryRemoveTaskWorkspace_PrunesStaleWorktreeMetadataWhenPathIsMiss
 		WorktreePath: worktreePath,
 	})
 	require.NoError(t, err)
+}
+
+func TestRepositoryRemoveTaskWorkspace_RemovesDirectoryThatIsNotAWorktree(t *testing.T) {
+	runner := subprocess.NewMockRunner(t)
+	worktreePath := filepath.Join(t.TempDir(), "repo-auth-rewrite")
+	require.NoError(t, os.MkdirAll(filepath.Join(worktreePath, "local"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(worktreePath, ".env"), []byte("A=1"), 0o600))
+	runner.EXPECT().
+		Run(mock.Anything, "/tmp/repo", "git", "worktree", "prune").
+		Return(subprocess.Result{}, nil).
+		Once()
+
+	err := New(runner).RemoveTaskWorkspace(context.Background(), &core.Task{
+		RepoRoot:     "/tmp/repo",
+		WorktreePath: worktreePath,
+	})
+	require.NoError(t, err)
+	require.NoDirExists(t, worktreePath)
 }
 
 // runGit runs git in dir, isolated from the user's and the system's git

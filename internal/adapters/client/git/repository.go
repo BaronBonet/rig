@@ -134,12 +134,16 @@ func (r *repository) RemoveTaskWorkspace(ctx context.Context, task *core.Task) e
 	if task == nil || strings.TrimSpace(task.WorktreePath) == "" {
 		return nil
 	}
-	if _, err := os.Stat(task.WorktreePath); err != nil {
-		if os.IsNotExist(err) {
-			_, pruneErr := r.runner.Run(ctx, task.RepoRoot, "git", "worktree", "prune")
-			return pruneErr
+	if _, err := os.Stat(filepath.Join(task.WorktreePath, ".git")); err != nil {
+		if !os.IsNotExist(err) {
+			return err
 		}
-		return err
+		// No worktree here: the path is gone, or holds only what rig seeded before git worktree add failed.
+		if err := os.RemoveAll(task.WorktreePath); err != nil {
+			return err
+		}
+		_, pruneErr := r.runner.Run(ctx, task.RepoRoot, "git", "worktree", "prune")
+		return pruneErr
 	}
 
 	_, err := r.runner.Run(
